@@ -2431,14 +2431,18 @@ def junit_results(path):
         suites = [e for e in root.iter() if local(e.tag) == "testsuite"] or [root]
         for suite in suites:
           # The suite's whole nesting, outermost first, and the nearest file a suite names.
-          chain, e = [], suite
+          suite_path, suite_file, e = [], "", suite
           while e is not None:
-              if local(e.tag) == "testsuite":
-                  chain.append(e)
+              tag = local(e.tag)
+              if tag == "testsuite":
+                  suite_path.append(e.get("name") or "")
+                  suite_file = suite_file or e.get("file") or ""
+              elif tag == "testsuites" and (e.get("name") or e.get("file")):
+                  # A merged report can group projects here. Keep the group distinct from
+                  # a suite of the same name, but ignore an anonymous wrapper.
+                  suite_path.append([e.get("name") or "testsuites", e.get("file") or ""])
               e = parent.get(e)
-          chain.reverse()
-          suite_path = [s.get("name") or "" for s in chain]
-          suite_file = next((s.get("file") for s in reversed(chain) if s.get("file")), "")
+          suite_path.reverse()
           # Errors on the suite itself are counted apart from tests (they aren't tests that ran),
           # by kind and message, so one replacing another of the same type (a cleanup error for
           # a collection error) shows; numbers in the message (times, ids) are blanked.
@@ -2512,7 +2516,7 @@ def junit_results(path):
 def show_test(t):
     parts = json.loads(t)
     where, suites = parts[0], parts[1]
-    # A container in a declared-totals key is [name, file]: shown with its file.
+    # Report groups and containers in declared-totals keys are [name, file].
     suites = [x if isinstance(x, str) else x[0] + (" [%s]" % x[1] if x[1] else "") for x in suites]
     return "::".join(x for x in [where, "/".join(suites)] + parts[2:] if x)
 

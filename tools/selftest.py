@@ -776,6 +776,25 @@ r = two_reports('<testsuites><testsuite name="orders"><testsuite name="s"><testc
                 '</testsuite></testsuite></testsuites>')
 if r.returncode == 0:
     bad.append("tests: a test under a renamed outer suite passed for the old one\n" + r.stdout)
+
+# A merged report can hold the same suite, class and case under two different projects.
+def grouped_case(group, outcome=""):
+    return ('<testsuites %s><testsuite name="unit"><testcase classname="Cart" name="total">%s</testcase>'
+            '</testsuite></testsuites>' % (group, outcome))
+
+
+api, web = 'name="api"', 'name="web"'
+for before, after, code, detail in (
+        (grouped_case(api) + grouped_case(web), grouped_case(web) * 2, 1, "stopped running: r::api/unit::Cart::total"),
+        (grouped_case(api, "<failure/>") + grouped_case(web), grouped_case(api) + grouped_case(web, "<failure/>"),
+         1, "new failure: r::web/unit::Cart::total"),
+        (grouped_case('file="a.xml"'), grouped_case('file="b.xml"'), 1, "stopped running:"),
+        (grouped_case(api), "<testsuites>%s</testsuites>" % grouped_case(api), 0, "tests kept"),
+        (grouped_case(api) + grouped_case(web), grouped_case(web) + grouped_case(api), 0, "tests kept")):
+    r = two_reports("<testsuites>%s</testsuites>" % before, "<testsuites>%s</testsuites>" % after)
+    if r.returncode != code or detail not in r.stdout:
+        bad.append("tests: expected %s for cases under report groups\n%s%s" % (detail, r.stdout, r.stderr))
+
 r = two_reports('<testsuite name="s"><testcase classname="k" name="x"><skipped/></testcase></testsuite>',
                 '<testsuite name="s"><testcase classname="k" name="x"><skipped/></testcase></testsuite>')
 if r.returncode == 0 or "tests kept" in r.stdout:
