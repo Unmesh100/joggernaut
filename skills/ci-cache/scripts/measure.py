@@ -727,6 +727,13 @@ def bucket(step_name, pattern=None):
     return "setup" if any(w in n for w in SETUP_WORDS) else "running"
 
 
+def job_for_timing(job):
+    """Keep skips in step order for name matching and occurrence numbers,
+    but treat them as untimed even if GitHub supplied both timestamps."""
+    return dict(job, steps=[{"name": s.get("name")} if s.get("conclusion") == "skipped" else s
+                            for s in job.get("steps") or []])
+
+
 def job_split(job, pattern=None):
     total = secs(job.get("started_at"), job.get("completed_at")) or 0.0
     waiting = secs(job.get("created_at"), job.get("started_at")) or 0.0
@@ -735,9 +742,12 @@ def job_split(job, pattern=None):
     # before cleanup, and the parts never add up to more than the job took.
     spans = []
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
+    job = job_for_timing(job)
     for s in job.get("steps", []):
-        a, b = step_span(s, j0, j1)
-        if a is not None and b > a:
+        a, b = ts(s.get("started_at")), ts(s.get("completed_at"))
+        if a is not None and b is not None:
+            a, b = clip(a, b, j0, j1)  # a step's stamps can run past its job's
+        if a is not None and b is not None and b > a:
             spans.append((a, b, bucket(s.get("name"), pattern)))
     got = {"running": 0.0, "setup": 0.0, "cleanup": 0.0}
     cuts = sorted({t for a, b, _ in spans for t in (a, b)})
@@ -886,25 +896,21 @@ def step_times(job, pattern=None):
     apart by its occurrence, never by a made-up name another step could have."""
     seen, out = {}, []
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
+    job = job_for_timing(job)
     for st in job.get("steps") or []:
         n = st.get("name") or ""
         seen[n] = seen.get(n, 0) + 1  # counted even untimed, so a later step keeps its number
-        a, b = step_span(st, j0, j1)
-        if a is None:
+        a, b = ts(st.get("started_at")), ts(st.get("completed_at"))
+        if a is None or b is None:
             continue
+        a, b = clip(a, b, j0, j1)  # as the buckets read it: a step's stamps can run past its job's
         d = max(0.0, b - a)
         out.append(((n, seen[n]), bucket(n, pattern), d))
     return out
 
 
-def step_span(step, j0, j1):
-    """A timed step clipped to its job. A skip with timestamps is not a
-    zero-second observation; a step that ran within one second can be."""
-    if step.get("conclusion") == "skipped":
-        return None, None
-    a, b = ts(step.get("started_at")), ts(step.get("completed_at"))
-    if a is None or b is None:
-        return None, None
+def clip(a, b, j0, j1):
+    """A step's span within its job's, by whichever of the job's bounds is known."""
     return (a if j0 is None else max(a, j0)), (b if j1 is None else min(b, j1))
 
 
@@ -913,9 +919,13 @@ def overlap_seconds(job):
     clipped to the job, so a reader can tell a one-second overlap from a real one."""
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
     spans = []
+    job = job_for_timing(job)
     for s in job.get("steps") or []:
-        a, b = step_span(s, j0, j1)
-        if a is not None and b > a:
+        a, b = ts(s.get("started_at")), ts(s.get("completed_at"))
+        if a is None or b is None:
+            continue
+        a, b = clip(a, b, j0, j1)
+        if b > a:
             spans.append((a, b))
     cuts = sorted({t for ab in spans for t in ab})
     return sum(hi - lo for lo, hi in zip(cuts, cuts[1:]) if sum(1 for a, b in spans if a <= lo and b >= hi) > 1)

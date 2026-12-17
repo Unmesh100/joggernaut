@@ -2334,6 +2334,16 @@ for end in (0, 40):
     if mm.step_times(job) != [(("Install", 1), "setup", 40), (("Test", 2), "running", 20)]:
         bad.append("split: a skip counted as a sample or renumbered the step that ran: %r" % mm.step_times(job))
 
+# A real zero-second execution still counts. Timing the job must not
+# erase the skipped occurrence or its original timestamps from the history.
+job = _job_steps([("Test", 0, 10), ("Test", 10, 10)], 10)
+job["steps"][0]["conclusion"] = "skipped"
+job["steps"][1]["conclusion"] = "success"
+original = copy.deepcopy(job)
+if mm.job_split(job)["other"] != 10 or mm.step_times(job) != [(("Test", 2), "running", 0)] \
+        or mm.overlap_seconds(job) != 0 or job != original:
+    bad.append("split: a zero-second execution was lost or the saved steps changed")
+
 with tempfile.TemporaryDirectory() as t:
     rows = []
     for i in range(3):
