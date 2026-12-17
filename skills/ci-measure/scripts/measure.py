@@ -736,10 +736,8 @@ def job_split(job, pattern=None):
     spans = []
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
     for s in job.get("steps", []):
-        a, b = ts(s.get("started_at")), ts(s.get("completed_at"))
-        if a is not None and b is not None:
-            a, b = clip(a, b, j0, j1)  # a step's stamps can run past its job's
-        if a is not None and b is not None and b > a:
+        a, b = step_span(s, j0, j1)
+        if a is not None and b > a:
             spans.append((a, b, bucket(s.get("name"), pattern)))
     got = {"running": 0.0, "setup": 0.0, "cleanup": 0.0}
     cuts = sorted({t for a, b, _ in spans for t in (a, b)})
@@ -891,17 +889,22 @@ def step_times(job, pattern=None):
     for st in job.get("steps") or []:
         n = st.get("name") or ""
         seen[n] = seen.get(n, 0) + 1  # counted even untimed, so a later step keeps its number
-        a, b = ts(st.get("started_at")), ts(st.get("completed_at"))
-        if a is None or b is None:
+        a, b = step_span(st, j0, j1)
+        if a is None:
             continue
-        a, b = clip(a, b, j0, j1)  # as the buckets read it: a step's stamps can run past its job's
         d = max(0.0, b - a)
         out.append(((n, seen[n]), bucket(n, pattern), d))
     return out
 
 
-def clip(a, b, j0, j1):
-    """A step's span within its job's, by whichever of the job's bounds is known."""
+def step_span(step, j0, j1):
+    """A timed step clipped to its job. A skip with timestamps is not a
+    zero-second observation; a step that ran within one second can be."""
+    if step.get("conclusion") == "skipped":
+        return None, None
+    a, b = ts(step.get("started_at")), ts(step.get("completed_at"))
+    if a is None or b is None:
+        return None, None
     return (a if j0 is None else max(a, j0)), (b if j1 is None else min(b, j1))
 
 
@@ -911,11 +914,8 @@ def overlap_seconds(job):
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
     spans = []
     for s in job.get("steps") or []:
-        a, b = ts(s.get("started_at")), ts(s.get("completed_at"))
-        if a is None or b is None:
-            continue
-        a, b = clip(a, b, j0, j1)
-        if b > a:
+        a, b = step_span(s, j0, j1)
+        if a is not None and b > a:
             spans.append((a, b))
     cuts = sorted({t for ab in spans for t in ab})
     return sum(hi - lo for lo, hi in zip(cuts, cuts[1:]) if sum(1 for a, b in spans if a <= lo and b >= hi) > 1)
