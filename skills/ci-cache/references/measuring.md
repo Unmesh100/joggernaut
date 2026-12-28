@@ -9,6 +9,15 @@ there and adds that folder to `.git/info/exclude`, so nothing gets committed.
 Needs Python 3.9+ and the GitHub CLI, logged in (`gh auth status`). If `gh`
 isn't logged in, stop and ask the person to run `gh auth login`.
 
+## Contents
+
+- [When the agent may not run the script's GitHub calls](#when-the-agent-may-not-run-the-scripts-github-calls)
+- [Baseline, before any change](#baseline-before-any-change)
+- [While the pull request is open](#while-the-pull-request-is-open)
+- [After merge](#after-merge)
+- [How compare decides, and why 5](#how-compare-decides-and-why-5)
+- [Break-it probe](#break-it-probe)
+
 ## When the agent may not run the script's GitHub calls
 
 Some teams guard what their agents run. `fetch` and `cachelog` run `gh`, and
@@ -30,9 +39,18 @@ gh api --method GET --paginate --slurp repos/OWNER/NAME/actions/runs/RUN_ID/jobs
 MEASURE split --runs-dir .joggernaut/saved
 ```
 
-Files are told apart by what they hold, so names don't matter. A run with
+Keep the `jobs-RUN_ID.json` name for empty job lists. The file name is
+the only way to tell which run an empty page belongs to. Overlapping
+pages count a run or job once; if copies disagree, save the pages again.
+When joining JSONL files from `fetch`, keep one row per run: `split`,
+`flaky` and `compare` refuse a repeated run id. A run with
 no jobs saved, fewer jobs than its pages' count, or only its latest
-attempt's jobs is left out and named; more than one in 20 stops it. This is
+attempt's jobs is left out and named; more than one in 20 stops it. A run
+that waited for a maintainer's approval (a fork's pull request) starts as
+attempt 2, and its first attempt made no jobs, so it reads the same as a
+rerun saved without `filter=all`: save that attempt's own answer beside the
+rest (`gh api --method GET repos/OWNER/NAME/actions/runs/RUN_ID/attempts/1 >
+.joggernaut/saved/attempt-RUN_ID-1.json`), and the run is read. This is
 for describing runs. `compare` refuses a folder: a saved listing can't show
 the query that filled it (a listing of successes alone is complete by its
 own count, with every failure missing), so a verdict reads only files
@@ -77,6 +95,9 @@ A rate limit stops `fetch` at once, with the time it resets.
 Even on a successful read, the distinct job ids must account for every
 page's `total_count`. If the count is missing or doesn't match, or two
 copies of a job disagree, `fetch` stops without replacing the old file.
+With `--created`, the run listing must agree across pages too: the same
+count, and the same record wherever a run id repeats. Only distinct runs
+count towards the window or the baseline's limit.
 
 Write `.joggernaut/baseline.md`: workflow, job and runner label measured, run
 count, median and the slowest runs as `split` printed them (and the group
@@ -110,8 +131,9 @@ record the same way on both sides:
 
 - The branch: `compare --base BRANCH` (the branch the fix merged into)
   keeps only pull request runs whose recorded target is that branch alone
-  (`fetch` records it, looking it up by the run's head branch once the pull
-  request has closed) and pushes to it. Everything else is left out on
+  (`fetch` records it, looking through every page of the head branch's pull
+  requests once the pull request has closed) and pushes to it. A branch
+  used for several bases doesn't identify one. Everything else is left out on
   both sides whether it passed or failed, fork runs included (closed fork
   pull requests can't be found), so a gap in the record can't shift the
   failure rate.
@@ -146,6 +168,11 @@ change at all. `fetch` records its window on each run (`fetch_window`), and
 `compare` refuses a side fetched without `--created`; a file that records
 none (an older `measure.py`'s, or one built by hand) is compared, with a
 line saying how its sides were read isn't known.
+
+If a workflow changed its display name, select it by file name
+(`--workflow ci.yml`). `compare` refuses a selection that leaves out runs
+of the same file or workflow id on the chosen event and base: the missing
+runs might be the failures.
 
 Runs that ran different jobs did different work. `compare` reads a run's
 work, as far as the jobs list shows it, as the set of jobs it ran (names
@@ -187,14 +214,18 @@ verdict ends in `_work_differs`. The same check runs on steps, always: when
 the timed jobs didn't all run the same steps (an `if:` on a step, such as a
 site build on some paths; the run file records each step's conclusion), the
 verdict ends in `_work_differs`, and `work_sets` gives the count of sets a
-side. Where a side holds more than one set, a median moves with the mix:
+side. Steps with the same name are numbered in job order, skips included:
+running the first `Test` step isn't running the second. Where a side holds
+more than one set, a median moves with the mix:
 compare runs that did the same work, or report the timings as unverified;
 don't build files that drop rows (the failure rate must read every run).
 Where each side holds one set but not the same one, the work changed
 between the sides (the change added, dropped or renamed a step, or the pull
 requests in each window differ): as with `_jobs_changed`, the verdict holds
-only if the workflow's diff explains every difference. A test's name includes its report's path inside the run's
-folder, as in `tests`, so save each run's reports under the same names (not
+only if the workflow's diff explains every difference. A test's name
+includes its report's path inside the run's folder, as in `tests`.
+Only a separate shard marker loses its number (`linux-shard-2`, not
+`workgroup-2`). Save each run's reports under the same names (not
 named by run id or commit), and a step named with a per-run expression
 makes each run its own set. A step a cache hit skips is the cache's
 effect: time hits and misses apart, each with both options

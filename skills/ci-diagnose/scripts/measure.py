@@ -185,7 +185,7 @@ def gh_text(cmd, what, parse=None):
         if n:
             sleep(BACKOFF[min(n, len(BACKOFF)) - 1])
         try:
-            out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+            out = subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8").stdout
         except FileNotFoundError:
             die("gh (the GitHub CLI) isn't installed or isn't on PATH; install it, or save the runs"
                 " with gh api yourself and read them with --runs-dir (references/measuring.md)")
@@ -197,7 +197,7 @@ def gh_text(cmd, what, parse=None):
             if not TRANSIENT.search(err):
                 raise
             code = re.search(r"HTTP \d+", first)
-            why = code.group(0) if code else first[:80]
+            why = code.group(0) if code else "gh exited with status %d" % e.returncode
             continue
         if parse is None:
             return out
@@ -321,6 +321,26 @@ def shape_problem(r):
     return "; ".join(why) or None
 
 
+# GitHub's run listing can give a file with its ref (".github/workflows/build.yml@main").
+# A file name that itself holds @ or ends in another workflow extension keeps it.
+PATH_AT_REF = re.compile(r"^(.*\.ya?ml)@(?!.*\.ya?ml$).+$")
+
+
+def normalized_paths(runs):
+    """Normalize workflow paths and fill a missing file from another run of the same workflow
+    id, so every reader matches and groups workflows the same way."""
+    for r in runs:
+        if r.get("path"):
+            r["path"] = PATH_AT_REF.sub(r"\1", r["path"])
+    # A run saved with no file but with its workflow's id takes the file another run of that
+    # id names.
+    id_path = {r["workflow_id"]: r["path"] for r in runs if r.get("path") and r.get("workflow_id") is not None}
+    for r in runs:
+        if not r.get("path") and r.get("workflow_id") in id_path:
+            r["path"] = id_path[r["workflow_id"]]
+    return runs
+
+
 def read_runs(path, saved_ok=True, need_jobs=True):
     """Runs from a JSONL file fetch wrote, or from a folder of GitHub's saved answers
     (runs_from_dir). A comparison passes saved_ok=False: a folder can't show the query that
@@ -331,11 +351,11 @@ def read_runs(path, saved_ok=True, need_jobs=True):
             die("%s is a folder of saved answers; compare reads only files fetch wrote: a saved"
                 " listing can't show which query filled it, so a missing failure can't be ruled out."
                 " Describe these runs with split --runs-dir; measure with fetch" % path)
-        return checked(path, runs_from_dir(path, need_jobs))
+        return normalized_paths(checked(path, runs_from_dir(path, need_jobs)))
     if not os.path.isfile(path):
         die("no file or folder %s" % path)
     runs = []
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             line = line.strip()
             if line:
@@ -343,14 +363,18 @@ def read_runs(path, saved_ok=True, need_jobs=True):
                     runs.append(json.loads(line))
                 except ValueError:
                     die("%s line %d isn't JSON; give a file fetch wrote, or a folder of saved answers" % (path, n))
-    return checked(path, runs)
+    return normalized_paths(checked(path, runs))
 
 
 def checked(path, runs):
+    seen = set()
     for r in runs:
         why = shape_problem(r)
         if why:
             die("%s: run %s %s; give a file fetch wrote" % (path, r.get("id") if isinstance(r, dict) else "?", why))
+        if r["id"] in seen:
+            die("%s repeats a run id (%d); join only histories that don't overlap" % (path, r["id"]))
+        seen.add(r["id"])
     return runs
 
 
@@ -367,22 +391,37 @@ def json_values(text):
         out.append(v)
 
 
+# What an attempt that made no jobs came to: one waiting for a maintainer's approval never
+# started, and one that failed at startup stopped before its first job.
+NO_JOBS = ("action_required", "startup_failure")
+
+
 def runs_from_dir(path, need_jobs=True):
     """Runs from a folder of GitHub's own answers, saved by the agent with GET calls:
-    run listings (`actions/runs`, objects with "workflow_runs") and jobs pages
-    (`actions/runs/ID/jobs?filter=all`, objects with "jobs", each job naming its run).
+    run listings (`actions/runs`, objects with "workflow_runs"), jobs pages
+    (`actions/runs/ID/jobs?filter=all`, objects with "jobs", each job naming its run) and,
+    for a run whose earlier attempts made no jobs, each such attempt's own answer
+    (`actions/runs/ID/attempts/N`, a run with its "run_attempt").
     Files are told apart by what they hold, not by name. For description only (split,
     flaky): a run that can't be read whole is left out and named, as fetch does; more than
     one in 20 stops it. No process is started."""
+    def keep(index, item, kind):
+        # Saved pages can overlap. Don't let file order decide whether a
+        # run passed or which attempt's jobs its listing describes.
+        if not isinstance(item, dict) or type(item.get("id")) is not int:
+            die("%s: a %s without a numeric id; save the pages again" % (path, kind))
+        if index.setdefault(item["id"], item) != item:
+            die("%s: copies of %s %d disagree; save the pages again" % (path, kind, item["id"]))
+
     if not os.path.isdir(path):
         die("%s isn't a folder" % path)
     files = sorted(os.path.join(root, f) for root, _, fs in os.walk(path) for f in fs if f.endswith(".json"))
     if not files:
         die("no .json files in %s; save GitHub's answers there as references/measuring.md says" % path)
-    runs, jobs, job_total, notes = {}, {}, {}, []
+    runs, jobs, job_total, notes, earlier = {}, {}, {}, [], {}
     for f in files:
         try:
-            with open(f) as fh:
+            with open(f, encoding="utf-8") as fh:
                 values = json_values(fh.read())
         except ValueError:
             die("%s isn't JSON; save each answer as gh api prints it" % f)
@@ -392,7 +431,7 @@ def runs_from_dir(path, need_jobs=True):
         for v in flat:
             if isinstance(v, dict) and "workflow_runs" in v:
                 for r in v["workflow_runs"]:
-                    runs[r["id"]] = r
+                    keep(runs, r, "run")
                     listed.add(r["id"])
                 total = max(total or 0, v.get("total_count") or 0)
             elif isinstance(v, dict) and "jobs" in v:
@@ -406,8 +445,13 @@ def runs_from_dir(path, need_jobs=True):
                 for j in v["jobs"]:
                     if not isinstance(j, dict) or "run_id" not in j or "id" not in j:
                         die("%s: a job without run_id or id; save each answer as gh api prints it" % f)
-                    jobs.setdefault(j["run_id"], {})[j["id"]] = j
+                    keep(jobs.setdefault(j["run_id"], {}), j, "job")
                     job_total[j["run_id"]] = max(job_total.get(j["run_id"], 0), v.get("total_count") or 0)
+            elif isinstance(v, dict) and "conclusion" in v and all(isinstance(v.get(k), int) for k in ("id", "run_attempt")):
+                attempts = earlier.setdefault(v["id"], {})
+                if attempts.setdefault(v["run_attempt"], v["conclusion"]) != v["conclusion"]:
+                    die("%s: copies of run %d attempt %d disagree; save the pages again"
+                        % (path, v["id"], v["run_attempt"]))
             else:
                 die("%s holds something other than a run listing or a jobs page" % f)
         if total is not None and len(listed) < total:
@@ -421,6 +465,7 @@ def runs_from_dir(path, need_jobs=True):
         js = sorted(jobs.get(r["id"], {}).values(), key=lambda j: (j.get("run_attempt", 1), j["id"]))
         why, att = None, r.get("run_attempt") or 1
         attempts = {j.get("run_attempt") or 1 for j in js}
+        rerun = attempt_mismatch(r, js)
         if r.get("status") != "completed":
             why = "not finished (%s)" % r.get("status")
         elif not need_jobs:
@@ -429,11 +474,16 @@ def runs_from_dir(path, need_jobs=True):
             why = "no jobs page saved (save it as jobs-%d.json)" % r["id"]
         elif len(js) < job_total.get(r["id"], 0):
             why = "%d of its %d jobs saved" % (len(js), job_total[r["id"]])
-        elif js and max(attempts) != att and not (r.get("conclusion") == "startup_failure" and max(attempts) < att):
-            # The listing and the jobs were saved at different times (a rerun in between).
-            why = "its jobs are of attempt %d but the listing says attempt %d; save both again" % (max(attempts), att)
-        elif att > 1 and js and attempts == {att}:
-            why = "only attempt %d's jobs saved; save them with filter=all" % att
+        elif rerun:
+            why = rerun + "; save both again"
+        elif att > 1 and js and attempts == {att} and any(
+                earlier.get(r["id"], {}).get(n) not in NO_JOBS for n in range(1, att)):
+            # Saved without filter=all, or the earlier attempts made no jobs: a run that waited
+            # for a maintainer's approval (a fork's pull request) starts as attempt 2. Only each
+            # earlier attempt's own answer tells the two apart.
+            why = ("only attempt %d's jobs saved; save them with filter=all, or, if its earlier attempts made none"
+                   " (a run that waited for approval starts as attempt 2), save each one's own answer too"
+                   " (actions/runs/%d/attempts/N)" % (att, r["id"]))
         if why:
             left_out.append("run %d (%s): %s" % (r["id"], r.get("conclusion") or r.get("status"), why))
             continue
@@ -447,20 +497,37 @@ def runs_from_dir(path, need_jobs=True):
     return out
 
 
+def attempt_mismatch(r, jobs):
+    """Why a run's jobs and its listing disagree on the attempt, or None. The two are read at
+    different times, so a rerun in between saves the listing's conclusion beside another
+    attempt's jobs. A startup failure on a rerun makes no jobs, so its newest jobs may be older."""
+    att = r.get("run_attempt") or 1
+    newest = max([j.get("run_attempt") or 1 for j in jobs] or [att])
+    if newest != att and not (r.get("conclusion") == "startup_failure" and newest < att):
+        return "its jobs are of attempt %d but the listing says attempt %d" % (newest, att)
+    return None
+
+
 # ---------------------------------------------------------------- fetch
 
 def prepare_out(path):
     """Create the output folder; keep .joggernaut/ out of the repository's commits."""
     proc()
+    # Git is asked in the folder the file goes to (the nearest that exists), not where this
+    # runs: from outside a repository its tracked files would pass unasked, and a file outside
+    # this repository isn't this one's to answer for.
+    full = os.path.abspath(path)
+    at = os.path.dirname(full)
+    while not os.path.isdir(at) and os.path.dirname(at) != at:
+        at = os.path.dirname(at)
+    git = lambda *args, **kw: subprocess.run(("git", "-C", at) + args, capture_output=True, **kw)
     try:
-        inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"],
-                                capture_output=True).returncode == 0
-        rc = subprocess.run(["git", "ls-files", "--error-unmatch", path],
-                            capture_output=True).returncode if inside else 1
+        inside = git("rev-parse", "--is-inside-work-tree").returncode == 0
+        rc = git("--literal-pathspecs", "ls-files", "--error-unmatch", "--", os.path.relpath(full, at)).returncode if inside else 1
     except OSError:
         inside, rc = False, 1
     if not inside:
-        here = os.path.abspath(".")
+        here = at
         while True:
             # A .jj folder is a Jujutsu workspace whose tracked files git can't see.
             if os.path.exists(os.path.join(here, ".git")) or os.path.exists(os.path.join(here, ".jj")):
@@ -491,15 +558,15 @@ def prepare_out(path):
     excl = None
     if ".joggernaut" in parts:
         try:
-            excl = subprocess.run(["git", "rev-parse", "--git-path", "info/exclude"], check=True,
-                                  capture_output=True, text=True).stdout.strip()
+            excl = git("rev-parse", "--git-path", "info/exclude", check=True, text=True).stdout.strip()
         except (OSError, subprocess.CalledProcessError):
             excl = None
     if excl:
+        excl = os.path.join(at, excl)  # git answers from the folder it was asked in
         os.makedirs(os.path.dirname(excl) or ".", exist_ok=True)
-        lines = open(excl).read().splitlines() if os.path.exists(excl) else []
+        lines = open(excl, encoding="utf-8").read().splitlines() if os.path.exists(excl) else []
         if ".joggernaut/" not in lines:
-            with open(excl, "a") as f:
+            with open(excl, "a", encoding="utf-8") as f:
                 f.write("\n.joggernaut/\n")
 
 
@@ -538,24 +605,39 @@ def cmd_fetch(a):
         q += "&branch=" + quote(a.branch, safe="")
     if a.created:
         q += "&created=" + quote(a.created, safe="")
-    runs, seen, page, total = [], set(), 1, None
-    while len(runs) < a.limit:
+    by_id, page, total = {}, 1, None
+    while len(by_id) < a.limit:
         data = gh_get("%s?%s&page=%d" % (base, q, page))
-        total = data.get("total_count") if total is None else total
-        batch = [r for r in data.get("workflow_runs", []) if r["id"] not in seen]
-        if not data.get("workflow_runs"):
+        if (not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list)
+                or type(data.get("total_count")) is not int or data["total_count"] < 0):
+            die("runs page %d: expected workflow_runs and total_count; fetch again" % page)
+        # A live diagnosis can shift as new runs finish. A closed window
+        # must still describe the same runs on the last page as on the first.
+        if total is None:
+            total = data["total_count"]
+        elif a.created and data["total_count"] != total:
+            die("total_count changed between runs pages (%d to %d); fetch the same window again"
+                % (total, data["total_count"]))
+        if not data["workflow_runs"]:
             break
-        seen.update(r["id"] for r in batch)  # a run created mid-listing shifts the pages
-        runs.extend(batch)
+        for r in data["workflow_runs"]:
+            if not isinstance(r, dict) or type(r.get("id")) is not int:
+                die("runs page %d: a run has no numeric id; fetch again" % page)
+            if by_id.setdefault(r["id"], r) != r and a.created:
+                die("run %d differs between listings; fetch the same window again" % r["id"])
+        if a.created and len(by_id) > total:
+            die("GitHub listed %d distinct runs but total_count is %d; fetch the same window again"
+                % (len(by_id), total))
         page += 1
+    runs = list(by_id.values())
     if a.created:
         # A window (START..END, or one day) is read whole; <=END (a baseline) keeps the
         # newest --limit runs up to END. Either way, every run kept must have finished.
         whole = not a.created.lstrip().startswith("<")
-        if whole and ((total or 0) > a.limit or len(runs) > a.limit):
+        if whole and total > a.limit:
             die("the window holds %d runs, more than --limit %d; raise --limit or choose a shorter"
-                " window, so the comparison sees all of it" % (max(total or 0, len(runs)), a.limit))
-        want = (total or 0) if whole else min(total or 0, a.limit)
+                " window, so the comparison sees all of it" % (total, a.limit))
+        want = total if whole else min(total, a.limit)
         if len(runs) < want:
             die("GitHub listed %d of the %d runs asked for (it lists at most 1,000 for a filtered"
                 " query); %s" % (len(runs), want, "choose a shorter window" if whole
@@ -573,7 +655,7 @@ def cmd_fetch(a):
         die("%d runs need up to %d requests; %d left" % (len(runs), 2 * len(runs) + 10, left))
     prepare_out(a.out)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(a.out) or ".", prefix=".measure-", suffix=".partial")
-    out = os.fdopen(fd, "w")
+    out = os.fdopen(fd, "w", encoding="utf-8")
     try:
         # A window read whole is a side a comparison counts failures over: a run left out could
         # be a failure the check never sees, so the first one stops it. Elsewhere a few may be
@@ -594,7 +676,7 @@ def cmd_fetch(a):
         print("  left out: " + line)
 
 
-def pr_bases(a, r):
+def pr_bases(a, r, history):
     """The branch each pull request of a run targeted, and the pull requests found for a run
     GitHub no longer lists. GitHub lists a run's pull request only while it is open, so for
     one from this repository ask for the pull requests from the run's head branch in any
@@ -606,24 +688,32 @@ def pr_bases(a, r):
     listed = r.get("pull_requests") or []
     head_repo = (r.get("head_repository") or {}).get("full_name")
     if (listed or not (r.get("event") or "").startswith("pull_request") or not r.get("head_branch")
-            or head_repo != a.repo):
+            or not head_repo or head_repo.lower() != a.repo.lower()):
         return [(p.get("base") or {}).get("ref") for p in listed], []
-    owner = a.repo.split("/")[0]
-    prs = gh_get("repos/%s/pulls?state=all&per_page=100&head=%s" % (
-        a.repo, quote("%s:%s" % (owner, r["head_branch"]), safe="")), missing=True, keep_going=True) or []
+    owner = head_repo.split("/")[0]
+    branch = r["head_branch"]
+    if branch not in history:
+        pages = gh_get("repos/%s/pulls?state=all&per_page=100&head=%s" % (
+            a.repo, quote("%s:%s" % (owner, branch), safe="")),
+            paginate=True, missing=True, keep_going=True) or []
+        # Reused branches can have hundreds of pull requests. Read every page once per
+        # fetch and keep only the bases and the intervals needed for the other runs.
+        bases, intervals, whole = set(), [], True
+        for page in pages:
+            for pr in page:
+                bases.add((pr.get("base") or {}).get("ref"))
+                if not pr.get("number") or not pr.get("created_at") or "closed_at" not in pr:
+                    whole = False
+                else:
+                    intervals.append((pr["number"], ts(pr["created_at"]), ts(pr["closed_at"])))
+        history[branch] = sorted(bases), intervals if whole else []
+    bases, intervals = history[branch]
     made = ts(r.get("created_at"))
-    # Every pull request needs its open time and a closed_at field (null while open), and the
-    # page must hold them all (under 100), or which were open then can't be told.
-    whole = made is not None and len(prs) < 100 and all(
-        p.get("number") and p.get("created_at") and "closed_at" in p for p in prs)
-    # Candidates only, never an owner: pull_request and pull_request_target runs, and a pull
-    # request counts until an hour after it closed (a `closed` event's run comes just after).
-    whole = whole and r.get("event") in ("pull_request", "pull_request_target")
-    open_then = [p for p in prs if whole and ts(p["created_at"]) <= made
-                 and (p["closed_at"] is None or made <= ts(p["closed_at"]) + 3600)]
-    # The bases stay every base the branch's pull requests used, as before: a pull request's
-    # base can change after the run, so the one found now isn't the run's for certain.
-    return sorted({(p.get("base") or {}).get("ref") for p in prs}), sorted(p["number"] for p in open_then)
+    if made is None or r.get("event") not in ("pull_request", "pull_request_target"):
+        return bases, []
+    # A closed event can start a run just after the pull request closes.
+    found = {n for n, opened, closed in intervals if opened <= made and (closed is None or made <= closed + 3600)}
+    return bases, sorted(found)
 
 
 def fetched_jobs(rid, pages):
@@ -649,27 +739,35 @@ def write_runs(a, runs, out, may_leave_out):
     """Write each run with its jobs. A run whose jobs (or pull requests) still can't be read
     after every try is left out, never written with no jobs; returns those, one line each.
     Stops once more than may_leave_out runs are left out."""
-    left_out = []
+    left_out, history = [], {}
     for i, r in enumerate(runs):
         if i and i % 50 == 0:
             check_rate()  # other tools may share this token; stop at the floor, not past it
             print("  %d of %d runs read" % (i, len(runs)), file=sys.stderr)
-        read = "jobs"
+        read, why, rerun = "jobs", None, None
         try:
             pages = gh_get("%s/runs/%d/jobs?filter=all&per_page=100" % ("repos/%s/actions" % a.repo, r["id"]),
                            paginate=True, keep_going=True)
             jobs = fetched_jobs(r["id"], pages)
-            read = "pull requests"
-            bases, found = pr_bases(a, r)
+            # A rerun between listing the run and reading its jobs saves the listing's
+            # conclusion beside another attempt's jobs: leave it out like a run not read.
+            rerun = attempt_mismatch(r, jobs)
+            if rerun:
+                why = rerun + " (rerun while fetching)"
+            else:
+                read = "pull requests"
+                bases, found = pr_bases(a, r, history)
         except Unread as e:
-            left_out.append("run %d (%s), %s read failed %d times: %s"
-                            % (r["id"], r.get("conclusion") or r.get("status"), read, TRIES, e.why))
+            why = "%s read failed %d times: %s" % (read, TRIES, e.why)
+        if why:
+            left_out.append("run %d (%s), %s" % (r["id"], r.get("conclusion") or r.get("status"), why))
             if len(left_out) > may_leave_out:
                 die("%s; not writing %s: %s" % (
                     left_out[-1], a.out,
-                    "a window read whole must hold every run (one left out could be a failure); its runs"
-                    " have all finished, so fetching it again reads the same ones" if not may_leave_out
-                    else "more than one run in 20 couldn't be read; fetch again later"))
+                    ("a window read whole must hold every run (one left out could be a failure); "
+                     + ("fetch it again once the rerun has finished" if rerun else
+                        "its runs have all finished, so fetching it again reads the same ones"))
+                    if not may_leave_out else "more than one run in 20 couldn't be read; fetch again later"))
             continue
         rec = record(r, jobs, bases, found)
         # How the run was read: the --created window (null without one), so compare can tell a
@@ -715,16 +813,29 @@ RUNNER_SETUP = ("set up job", "initialize containers")
 RUNNER_CLEANUP = ("complete job", "stop containers")
 
 
-def bucket(step_name, pattern=None):
+def is_runner_post(name, earlier):
+    """An action's own post step is "Post " followed by a step seen earlier; a repository
+    step whose name only starts with "Post" ("Post results") is work."""
+    return name.startswith("post ") and name[5:] in earlier
+
+
+def bucket(step_name, pattern=None, earlier=()):
     """setup, running or cleanup, by step name (lower case for --setup-pattern)."""
     n = (step_name or "").lower()
-    if n.startswith("post ") or n in RUNNER_CLEANUP:
+    if is_runner_post(n, earlier) or n in RUNNER_CLEANUP:
         return "cleanup"
     if n in RUNNER_SETUP:
         return "setup"
     if pattern:
         return "setup" if re.search(pattern, n) is not None else "running"
     return "setup" if any(w in n for w in SETUP_WORDS) else "running"
+
+
+def step_span(step):
+    """A skip keeps its place and name, but its timestamps are not a timing sample."""
+    if step.get("conclusion") == "skipped":
+        return None, None
+    return ts(step.get("started_at")), ts(step.get("completed_at"))
 
 
 def job_split(job, pattern=None):
@@ -734,13 +845,16 @@ def job_split(job, pattern=None):
     # steps), so each stretch of the job's clock goes to one bucket, running before setup
     # before cleanup, and the parts never add up to more than the job took.
     spans = []
+    earlier = set()
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
     for s in job.get("steps", []):
-        a, b = ts(s.get("started_at")), ts(s.get("completed_at"))
+        n = (s.get("name") or "").lower()
+        a, b = step_span(s)
         if a is not None and b is not None:
             a, b = clip(a, b, j0, j1)  # a step's stamps can run past its job's
         if a is not None and b is not None and b > a:
-            spans.append((a, b, bucket(s.get("name"), pattern)))
+            spans.append((a, b, bucket(s.get("name"), pattern, earlier)))
+        earlier.add(n)
     got = {"running": 0.0, "setup": 0.0, "cleanup": 0.0}
     cuts = sorted({t for a, b, _ in spans for t in (a, b)})
     for lo, hi in zip(cuts, cuts[1:]):
@@ -763,9 +877,10 @@ def latest_jobs(run):
 
 
 def run_wall(run):
-    jobs = [j for j in latest_jobs(run) if j.get("completed_at")]
+    """Run start to the last job that ran and finished, or None when no job ran."""
+    jobs = [j for j in latest_jobs(run) if executed(j) and j.get("completed_at")]
     if not jobs:
-        return secs(run.get("run_started_at") or run.get("created_at"), run.get("updated_at"))
+        return None
     start = run.get("run_started_at") or run.get("created_at")
     return max(secs(start, j["completed_at"]) or 0.0 for j in jobs)
 
@@ -787,7 +902,10 @@ def slowest_path(run):
     done = [j for j in this_attempt(run) if j.get("completed_at") and j.get("created_at")]
     if not done:
         return None
-    node = max(done, key=lambda j: ts(j["completed_at"]))
+    # Ties go to the job queued first, then by name and id, so the same history gives the same
+    # path whether the final job or a link's predecessor is tied.
+    tie = lambda j: (-ts(j["completed_at"]), ts(j["created_at"]), j.get("name") or "", j.get("id", 0))
+    node = min(done, key=tie)
     ran = [j for j in done if executed(j)]
     chain, between, ties = [node], 0.0, 0
     while True:
@@ -795,8 +913,7 @@ def slowest_path(run):
         prior = [j for j in ran if ts(j["created_at"]) < queued and ts(j["completed_at"]) <= queued + LINK_EARLY]
         if not prior:
             break
-        # Ties go to the job queued first, then by name, so the same history gives the same path.
-        prior.sort(key=lambda j: (-ts(j["completed_at"]), ts(j["created_at"]), j.get("name") or ""))
+        prior.sort(key=tie)
         p = prior[0]
         # A long gap is time no listed job explains (an approval, a concurrency group): it
         # stays "between", never given to a job.
@@ -812,10 +929,10 @@ def this_attempt(run):
     """The final attempt's jobs that ran in it. A rerun of failed jobs lists the jobs that
     passed before under the new attempt too, newly queued but with their old start and end:
     they ran before this attempt started, so its path and its called workflows' times
-    leave them out."""
+    leave them out. A skipped job never ran, even when it has timestamps."""
     start = ts(run.get("run_started_at") or run.get("created_at"))
     return [j for j in latest_jobs(run)
-            if (j.get("started_at") or j.get("created_at")) and ts(j.get("started_at") or j["created_at"]) >= start - LINK_EARLY]
+            if executed(j) and ts(j.get("started_at")) >= start - LINK_EARLY]
 
 
 def path_split(run, pattern=None):
@@ -870,9 +987,7 @@ def own_seconds(job):
     total, earlier = 0.0, set()
     for st in job.get("steps") or []:
         n = (st.get("name") or "").lower()
-        # An action's own post step is named "Post " and the step it follows; a step of the
-        # repository's that only starts with "Post" ("Post results") is work.
-        runner_post = n.startswith("post ") and n[5:] in earlier
+        runner_post = is_runner_post(n, earlier)
         earlier.add(n)
         if n in RUNNER_SETUP or n in RUNNER_CLEANUP or runner_post or st.get("conclusion") == "skipped":
             continue
@@ -883,20 +998,23 @@ def own_seconds(job):
     return total
 
 
-def step_times(job, pattern=None):
+def step_times(job, pattern=None, include_untimed=False):
     """((name, occurrence), bucket, seconds) for each timed step: a repeated name is told
     apart by its occurrence, never by a made-up name another step could have."""
-    seen, out = {}, []
+    seen, out, earlier = {}, [], set()
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
     for st in job.get("steps") or []:
         n = st.get("name") or ""
         seen[n] = seen.get(n, 0) + 1  # counted even untimed, so a later step keeps its number
-        a, b = ts(st.get("started_at")), ts(st.get("completed_at"))
-        if a is None or b is None:
-            continue
-        a, b = clip(a, b, j0, j1)  # as the buckets read it: a step's stamps can run past its job's
-        d = max(0.0, b - a)
-        out.append(((n, seen[n]), bucket(n, pattern), d))
+        bkt = bucket(n, pattern, earlier)
+        a, b = step_span(st)
+        if a is not None and b is not None:
+            a, b = clip(a, b, j0, j1)  # as the buckets read it: a step's stamps can run past its job's
+            d = max(0.0, b - a)
+            out.append(((n, seen[n]), bkt, d))
+        elif include_untimed:
+            out.append(((n, seen[n]), bkt, None))
+        earlier.add(n.lower())
     return out
 
 
@@ -911,7 +1029,7 @@ def overlap_seconds(job):
     j0, j1 = ts(job.get("started_at")), ts(job.get("completed_at"))
     spans = []
     for s in job.get("steps") or []:
-        a, b = ts(s.get("started_at")), ts(s.get("completed_at"))
+        a, b = step_span(s)
         if a is None or b is None:
             continue
         a, b = clip(a, b, j0, j1)
@@ -958,6 +1076,8 @@ def executions(r):
     key = lambda j: (j.get("name"), j.get("started_at"), j.get("completed_at"))
     first, seen, jobs = {}, set(), []
     for j in r.get("jobs", []):
+        if j.get("conclusion") == "skipped":
+            continue  # a skipped job never ran, even if its timestamps span time
         # A job cancelled in the queue can have both timestamps without ever using a
         # runner. Keep older records with no runner field and jobs whose steps did run.
         if (j.get("conclusion") == "cancelled" and "runner_name" in j and not j["runner_name"]
@@ -1019,17 +1139,6 @@ def cmd_split(a):
     for r in every:
         if r.get("head_sha"):
             r["head_sha"] = r["head_sha"].lower()  # one commit, however a file spells it
-    # GitHub's run listing can give a file with its ref (".github/workflows/build.yml@main").
-    for r in every:
-        if r.get("path"):
-            # (Not when what follows is itself a workflow file name, which is a legal file name.)
-            r["path"] = re.sub(r"(\.ya?ml)@(?!.*\.ya?ml$).*$", r"\1", r["path"])
-    # A run saved with no file but with its workflow's id takes the file another run of that
-    # id names.
-    id_path = {r["workflow_id"]: r["path"] for r in every if r.get("path") and r.get("workflow_id") is not None}
-    for r in every:
-        if not r.get("path") and r.get("workflow_id") in id_path:
-            r["path"] = id_path[r["workflow_id"]]
     # (fetch saves a run's file and id together; a run with an id and no file comes only from
     # a hand-built file, and is taken as its id's workflow.)
     # --workflow selects by display name, as it always has: a file name would read runs the
@@ -1132,7 +1241,8 @@ def cmd_split(a):
             if len(rs) > 1 and not failed:
                 # From the push (creation), so a rerun's extra wait counts.
                 start = min(ts(x["created_at"]) for x in rs)
-                ends = [ts(j["completed_at"]) for x in rs for j in latest_jobs(x) if j.get("completed_at")]
+                ends = [ts(j["completed_at"]) for x in rs for j in latest_jobs(x)
+                        if executed(j) and j.get("completed_at")]
                 if ends:
                     cross.append(max(ends) - start)
     # Each workflow once, by its newest run's display name (a file can be renamed).
@@ -1200,8 +1310,10 @@ def cmd_split(a):
             if worker is not None:
                 wn = worker.get("name") or ""
                 workers[wn] = workers.get(wn, 0) + 1
-                for name, b, d in step_times(worker, a.setup_pattern):
-                    worker_steps.setdefault(wn, {}).setdefault((name, b), []).append(d)
+                for name, b, d in step_times(worker, a.setup_pattern, include_untimed=True):
+                    samples = worker_steps.setdefault(wn, {}).setdefault((name, b), [])
+                    if d is not None:
+                        samples.append(d)
                 both = overlap_seconds(worker)
                 if both > 0:
                     overlapped[wn] = overlapped.get(wn, 0) + 1
@@ -1253,7 +1365,7 @@ def cmd_split(a):
     out["last_working_job_steps_overlap_job_seconds"] = {wn: median(v) for wn, v in worker_secs.items()}
     out["last_working_job_steps"] = {wn: [{"step": n, "occurrence": k, "bucket": b,
                                            "runs": len(v), "median": median(v)}
-                                          for ((n, k), b), v in st.items()] for wn, st in worker_steps.items()}
+                                          for ((n, k), b), v in st.items() if v] for wn, st in worker_steps.items()}
 
     jobs_table = []
     for key, sps in per_job.items():
@@ -1321,12 +1433,21 @@ def cmd_split(a):
             # A job is its name and runner labels, so same-name legs on other runners stay apart.
             by_name.setdefault((j.get("name"), tuple(sorted(j.get("labels") or []))), []).append(j)
         for (name, labs), js in by_name.items():
-            # Only a pass in a later attempt than a failure counts: two same-name jobs in
-            # one attempt (a failed and a passing leg) are not a rerun.
+            # A rerun of failed jobs lists jobs that passed before under the newer attempt too,
+            # with their old start and end: the same execution listed again, not a pass on the
+            # rerun. Drop a later copy with the same times and result before looking for flakes.
             failed = [j.get("run_attempt", 1) for j in js if j.get("conclusion") in ("failure", "timed_out")]
-            if failed and any(j.get("conclusion") == "success" and j.get("run_attempt", 1) > min(failed)
-                              for j in js):
-                k = (r.get("path") or r.get("name") or "", r.get("name") or "", name or "", labs)
+            if not failed:
+                continue
+            passes = {}
+            for j in js:
+                if j.get("conclusion") != "success":
+                    continue
+                att = j.get("run_attempt", 1)
+                sig = (j.get("started_at"), j.get("completed_at")) if j.get("started_at") else att
+                passes[sig] = min(att, passes.get(sig, att))
+            if passes and max(passes.values()) > min(failed):
+                k = (wf_key(r), r.get("name") or "", name or "", labs)
                 flakes[k] = flakes.get(k, 0) + 1
     shown = {}
     for (path_, wf, job, labs) in flakes:
@@ -1552,7 +1673,10 @@ def on_base(r, base):
 
 
 def load_cache_state(a):
-    return json.load(open(a.cache_state)) if a.cache_state else {}
+    if not a.cache_state:
+        return {}
+    with open(a.cache_state, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def outside_cohort(r, a, cache):
@@ -1594,11 +1718,17 @@ def on_runner(r, a):
 
 
 FAILED = ("failure", "timed_out", "startup_failure")
+# Conclusions of runs that never supplied test results: skipped or neutral runs, and a
+# run waiting for approval. They are neither failures nor finished runs in any rate.
+DID_NOT_RUN = (None, "skipped", "neutral", "action_required")
 
 
 def run_failed(r):
     """For the failure check, whatever is timed: the run failed, any job in any attempt
-    failed, or it was rerun. A run cancelled after an attempt failed still failed."""
+    failed, or it was rerun. A run cancelled after an attempt failed still failed, and
+    a run waiting for approval never ran."""
+    if r.get("conclusion") == "action_required":
+        return False
     jobs_failed = any(j.get("conclusion") in FAILED for j in r.get("jobs", []))
     if r.get("conclusion") == "cancelled":
         return jobs_failed
@@ -1667,7 +1797,10 @@ def timed_runs(runs, a, side, excluded, keep=None):
                             # clock is read first, as main read it: an unreadable one stops.)
                             why, d = "job %s has no start time" % a.job, None
             else:
-                d = run_wall(r)
+                if not any(executed(j) for j in latest_jobs(r)):
+                    why = "no job started"
+                else:
+                    d = run_wall(r)
         if not why and d is not None and d <= 0:
             why = "zero duration"
         if why or d is None:
@@ -1733,11 +1866,25 @@ def cmd_compare(a):
     if both:
         die("%d run(s) are on both sides, e.g. %s; fetch the after side with --created"
             % (len(both), sorted(both)[0]))
-    if a.workflow and not any(workflow_matches(r, a.workflow) for r in rb + ra):
+    matched = [r for r in rb + ra if workflow_matches(r, a.workflow)]
+    if a.workflow and not matched:
         die("no run matches workflow %r (give its name or file name)" % a.workflow)
-    names = {r.get("path") or r.get("name") for r in rb + ra if workflow_matches(r, a.workflow)}
+    names = {wf_key(r) for r in matched}
     if len(names) > 1:
         die("runs from %d workflows; pass --workflow to compare one" % len(names))
+    target = lambda r: (not a.event or r.get("event") == a.event) and on_base(r, a.base)
+    if a.workflow:
+        # A pull request can rename the workflow. Filtering on the display name
+        # alone would then drop some of its runs, including any failures.
+        paths = {r["path"] for r in matched if r.get("path")}
+        ids = {r["workflow_id"] for r in matched if r.get("workflow_id") is not None}
+        for r in rb + ra:
+            if not target(r) or workflow_matches(r, a.workflow):
+                continue
+            if r.get("path") in paths or r.get("workflow_id") in ids:
+                die("--workflow %r leaves out run %d of the same workflow (%s, named %r); select the"
+                    " whole workflow by file name or measure a period with one file"
+                    % (a.workflow, r["id"], wf_key(r), r.get("name")))
     # How each side was read (#22). fetch records its --created window on every run; without one
     # it keeps only runs that had finished, so a side read while slow runs were still going
     # holds the fast ones. A file from an older measure.py, or built by hand, records nothing.
@@ -1749,10 +1896,6 @@ def cmd_compare(a):
                 " finished (read while slow runs were going, it holds the fast ones); fetch each side"
                 " with --created START..END once that window has ended" % side)
         windows[side] = sorted({r["fetch_window"] for r in rs}) if all("fetch_window" in r for r in rs) else None
-    for side, rs in (("before", rb), ("after", ra)):
-        ids = [r["id"] for r in rs]
-        if len(ids) != len(set(ids)):
-            die("the %s file repeats a run id" % side)
     if a.min_runs < MIN_RUNS:
         die("--min-runs can't go below %d: with fewer runs a side, a 95%% interval can"
             " hardly or never rule out no change" % MIN_RUNS)
@@ -1774,9 +1917,8 @@ def cmd_compare(a):
         die("no run ran a job named %r" % a.ran)
     # The selection the failure check reads: every run of the workflow and event, any
     # outcome. The runner, job and cache filters choose only which runs are timed.
-    in_workflow = lambda r: (workflow_matches(r, a.workflow) and (not a.event or r.get("event") == a.event)
-                             and on_base(r, a.base))
-    finished = lambda rs: [r for r in rs if in_workflow(r) and r.get("conclusion") not in (None, "skipped", "neutral")]
+    in_workflow = lambda r: workflow_matches(r, a.workflow) and target(r)
+    finished = lambda rs: [r for r in rs if in_workflow(r) and r.get("conclusion") not in DID_NOT_RUN]
     cache = load_cache_state(a)
     # The selection the label and routing checks read: every run of the workflow, event and
     # base, any outcome, and with --ran the runs where that job asked for a runner in some
@@ -1931,7 +2073,7 @@ def cmd_compare(a):
         # Every finished run except ones a newer push cancelled. A failed or rerun first
         # attempt counts as a failure even if the rerun passed.
         rs = [r for r in rs if in_workflow(r)]
-        done = [r for r in rs if r.get("conclusion") not in (None, "skipped", "neutral")
+        done = [r for r in rs if r.get("conclusion") not in DID_NOT_RUN
                 and (r.get("conclusion") != "cancelled" or run_failed(r))]
         bad = [r for r in done if run_failed(r)]
         return (len(bad), len(done))
@@ -2023,7 +2165,7 @@ def cmd_compare(a):
     # timings nor the failure rate. A change that gets slow runs cancelled can look faster.
     cancelled = lambda rs: (sum(1 for r in rs if in_workflow(r) and r.get("conclusion") == "cancelled"
                                 and not run_failed(r)),
-                            sum(1 for r in rs if in_workflow(r) and r.get("conclusion") not in (None, "skipped", "neutral")))
+                            sum(1 for r in rs if in_workflow(r) and r.get("conclusion") not in DID_NOT_RUN))
     res["cancelled_before"], res["cancelled_after"] = cancelled(rb), cancelled(ra)
     # Cancellations are checked in every workload on its own (each named job's runs, and the
     # runs where all ran); the first that rose beyond chance is the one reported.
@@ -2042,7 +2184,7 @@ def cmd_compare(a):
         # over the same runs as the failure rate.
         rs = [r for r in rs if in_workflow(r)]
         # Cancelled runs cost minutes too, and avoiding them is often the saving.
-        return [run_minutes(r) for r in rs if r.get("conclusion") not in (None, "skipped", "neutral")]
+        return [run_minutes(r) for r in rs if r.get("conclusion") not in DID_NOT_RUN]
 
     def per_day(rs, m):
         rs = [r for r in rs if in_workflow(r)]
@@ -2052,7 +2194,7 @@ def cmd_compare(a):
     mb, ma = minutes(rb), minutes(ra)
     res["runner_minutes_median_before"], res["runner_minutes_median_after"] = median(mb), median(ma)
     exact = lambda rs: [run_minutes(r, True) for r in rs if in_workflow(r)
-                        and r.get("conclusion") not in (None, "skipped", "neutral")]
+                        and r.get("conclusion") not in DID_NOT_RUN]
     res["runner_minutes_exact_median_before"] = median(exact(rb))
     res["runner_minutes_exact_median_after"] = median(exact(ra))
     res["runner_minutes_a_day_before"], res["runner_minutes_a_day_after"] = per_day(rb, mb), per_day(ra, ma)
@@ -2211,9 +2353,19 @@ def cmd_compare(a):
     # As for job sets, --end is on the run's clock: a step in another job can move this end.
     own_only = a.job and not a.end
     timed_jobs = lambda r, j: [j] if own_only else [x for x in latest_jobs(r) if executed(x)]
-    steps_of = lambda r, j: tuple(sorted((x.get("name") or "", tuple(
-        s_.get("name") or "" for s_ in x.get("steps") or [] if s_.get("conclusion") not in (None, "skipped")))
-        for x in timed_jobs(r, j)))
+
+    def ran_steps(job):
+        # Number namesakes before dropping skips, as in step_times: two steps
+        # both called "Test" can run different suites under opposite conditions.
+        seen = {}
+        for step in job.get("steps", []):
+            name = step.get("name") or ""
+            seen[name] = seen.get(name, 0) + 1
+            if step.get("conclusion") not in (None, "skipped"):
+                yield name, seen[name]
+
+    def steps_of(r, j):
+        return tuple(sorted((x.get("name") or "", tuple(ran_steps(x))) for x in timed_jobs(r, j)))
 
     def tests_of(r, j):
         folder = os.path.join(a.tests, str(r["id"]))
@@ -2379,8 +2531,10 @@ def local(tag):
 
 # Shard numbers are blanked so re-sharding keeps a test's id; platform and runtime
 # names (linux, windows, py312, node-20) are kept, so a test that moved legs shows.
-SHARD = re.compile(r"((?:shard|part|chunk|split|slice|group|batch|worker|index|node-index)[-_ ]?)\d+(?:[-_ ]?of[-_ ]?\d+)?",
-                   re.I)
+# Match a whole marker, not "group-1" in "workgroup-1". Underscores, like
+# hyphens, can separate markers; leave the trailing separator for the next one.
+SHARD = re.compile(r"((?:^|[\W_])(?:shard|part|chunk|split|slice|group|batch|worker|index|node-index)[-_ ]?)"
+                   r"\d+(?:[-_ ]?of[-_ ]?\d+)?(?=$|[\W_])", re.I)
 NOT_RUN = {"notrun", "skipped", "suppressed", "disabled", "ignored", "pending"}
 FAILED_TAGS = {"failure", "error", "flakyFailure", "flakyError", "rerunFailure", "rerunError"}
 FAILED_WORDS = {"failed", "failure", "fail", "error", "errored", "broken"}
@@ -2435,6 +2589,12 @@ def junit_results(path):
         # An unnamed group and one literally called "testsuites" can share a file.
         return [local(e.tag), e.get("name") or "", e.get("file") or ""]
 
+    def suite_names(chain, file_):
+        # Keep the usual short name when the case already names the suite's
+        # file. A different file higher up can identify a separate project.
+        return [name if tag == "testsuite" and (not f or f == file_) else [tag, name, f]
+                for tag, name, f in chain]
+
     def add_error(where, suites, file_, kind, element):
         # Use the message, else the whole text (a traceback can end with a note). Blank
         # addresses and numbers; keep only a digest since the message can hold a secret.
@@ -2449,6 +2609,8 @@ def junit_results(path):
             root = ET.parse(f).getroot()
         except ET.ParseError:
             die("not JUnit XML: %s" % f)
+        if local(root.tag) not in ("testsuite", "testsuites"):
+            continue  # XML that isn't JUnit (coverage.xml, say) is not a test report
         where = os.path.relpath(f, path) if os.path.isdir(path) else ""
         where = SHARD.sub(lambda m: m.group(1) + "#", re.sub(r"\.xml$", "", where))
         cases = 0
@@ -2456,18 +2618,19 @@ def junit_results(path):
         suites = [e for e in root.iter() if local(e.tag) == "testsuite"] or [root]
         for suite in suites:
           # The suite's whole nesting, outermost first, and the nearest file a suite names.
-          suite_path, suite_file, e = [], "", suite
+          chain, suite_file, e = [], "", suite
           while e is not None:
               tag = local(e.tag)
               if tag == "testsuite":
-                  suite_path.append(e.get("name") or "")
+                  chain.append(container(e))
                   suite_file = suite_file or e.get("file") or ""
               elif tag == "testsuites" and (e.get("name") or e.get("file")):
                   # A merged report can group projects here. Keep the group distinct from
                   # a suite of the same name, but ignore an anonymous wrapper.
-                  suite_path.append(container(e))
+                  chain.append(container(e))
               e = parent.get(e)
-          suite_path.reverse()
+          chain.reverse()
+          suite_path = suite_names(chain, suite_file)
           # Errors on the suite itself are counted apart from tests (they aren't tests that ran),
           # by kind and message, so one replacing another of the same type (a cleanup error for
           # a collection error) shows; numbers in the message (times, ids) are blanked.
@@ -2477,17 +2640,18 @@ def junit_results(path):
           for tc in [c for c in suite if local(c.tag) == "testcase"]:
             cases += 1
             out = case_outcome(tc)
+            file_ = tc.get("file") or suite_file
+            path_ = suite_names(chain, file_) if file_ != suite_file else suite_path
+            case = [where, path_, tc.get("classname") or "", file_, tc.get("name") or ""]
             # Retry history (Surefire's <flakyFailure>, <rerunError> and the like) is kept per
             # test: the final outcome decides pass or fail, and more retries count as a failure.
             retried = sum(1 for g in tc if local(g.tag) in RETRY_TAGS)
             if retried:
-                rk = json.dumps([where, suite_path, tc.get("classname") or "", tc.get("file") or suite_file or "",
-                                 tc.get("name") or "", "(retried)"])
+                rk = json.dumps(case + ["(retried)"])
                 errs[rk] = errs.get(rk, 0) + retried
             if out in ("passed", "failed"):
                 executed[0] += 1
-            add([where, suite_path, tc.get("classname") or "", tc.get("file") or suite_file or "",
-                 tc.get("name") or ""], out)
+            add(case, out)
         if not cases:
             die("no test cases in %s; is it a JUnit report?" % f)
         # Every container's declared totals, the root and nested <testsuites> included. Per
@@ -2507,9 +2671,13 @@ def junit_results(path):
         for e in containers:
             # The container's whole ancestry, each with the file it names: same-name suites
             # under parents that name different files are different containers.
+            # Anonymous wrappers are transparent to named descendants. Their own
+            # totals and errors still belong to a particular level in the report.
+            anonymous = local(e.tag) == "testsuites" and not (e.get("name") or e.get("file"))
             chain, x = [], e
             while x is not None:
-                if local(x.tag) in ("testsuite", "testsuites"):
+                tag = local(x.tag)
+                if tag == "testsuite" or (tag == "testsuites" and (anonymous or x.get("name") or x.get("file"))):
                     chain.append(container(x))
                 x = parent.get(x)
             path_ = chain[::-1]
@@ -2666,8 +2834,8 @@ CROSS_PRS = 3
 def failed_tests(folder, workflow, identities, short=False):
     """One run's test evidence, from every file under its folder: JUnit XML, and any
     failed.txt, one failing test name a line, for a suite that keeps no report. Returns
-    (failed names, names a JUnit report shows passed, XML files that aren't JUnit), or None
-    when the folder holds no evidence at all. A test that passed only on a retry inside the
+    failures, passes, skipped files, text and JUnit names, per-attempt passes and attempt
+    folders, even for a rerun whose artifact folders contain no reports. A test that passed only on a retry inside the
     job (Surefire's flakyFailure and the like) failed. A test's name is its artifact folders
     (a matrix leg's) and its suites, class, file and name: folders named by number or attempt
     and the report's file name are left out, so the same test matches across runs. With short,
@@ -2699,7 +2867,7 @@ def failed_tests(folder, workflow, identities, short=False):
             if f == "failed.txt":
                 # Named by the artifact folder it sits in (a matrix leg's), as JUnit tests are.
                 found = True
-                with open(path) as fh:
+                with open(path, encoding="utf-8") as fh:
                     names = {"::".join(x for x in (leg(path), l.strip()) if x) for l in fh if l.strip()}
                 failed.update(names)
                 txt.update(names)
@@ -2752,7 +2920,7 @@ def failed_tests(folder, workflow, identities, short=False):
                     if att:
                         att[0].add(key)
     if not found:
-        return None if not skipped else ([], [], skipped, set(), set(), {}, dirs)
+        return None, None, skipped, set(), set(), {}, dirs
     # Attempts with a report read (JUnit or failed.txt): a folder of coverage alone is no report.
     return failed, passed - failed, skipped, txt, junit, {n: p - f for n, (f, p) in attempts.items()}, dirs
 
@@ -2770,18 +2938,28 @@ def cmd_flaky(a):
         return ("branch", r.get("event"), r.get("head_repo"), r.get("head_branch"))
     # Runs are lined up per workflow file and per base (the branch a pull request targets, or
     # the branch pushed): a base that broke breaks its own line only.
-    # A pull request whose base wasn't recorded (GitHub lists a run's pull requests only while
-    # open, and a fork's not at all) gets a line of its own: only its own runs can stand around
-    # its failures, so it never stands alone.
+    # A closed branch can list every base it ever targeted. Two runs with the
+    # same possible bases needn't have targeted the same one. Like a run with
+    # no base, keep the failure but don't use it to establish recurrence.
+    multiple_bases = {r["id"] for r in runs if (r.get("event") or "").startswith("pull_request")
+                      and len(set(r.get("pull_request_bases") or [])) > 1}
+
     def line_of(r):
-        wf = r.get("path") or r.get("name") or ""
+        wf = wf_key(r)
         ev = r.get("event") or ""
         if not ev.startswith("pull_request"):
             return wf, (ev, r.get("head_branch"))
-        return wf, (ev,) + (tuple(r.get("pull_request_bases") or []) or ("base unknown",) + pr_of(r))
+        bases = r.get("pull_request_bases")
+        if not bases or r["id"] in multiple_bases:
+            return wf, (ev, "base unknown") + pr_of(r)
+        return wf, (ev, bases[0])
     if not os.path.isdir(a.reports):
         die("%s isn't a folder" % a.reports)
-    reports, empty, not_junit, txt_names, junit_names, attempt_info = {}, [], [], set(), set(), {}
+    reports, empty, not_junit, txt_names, junit_names, reported = {}, [], [], set(), set(), {}
+    # A rerun can start after the listing was saved. The jobs and the
+    # top-level attempt folders can each show a later attempt.
+    last = {r["id"]: max([r.get("run_attempt") or 1] + [j.get("run_attempt") or 1 for j in r.get("jobs", [])])
+            for r in runs}
     identities = {}
     for d in sorted(os.listdir(a.reports)):
         folder = os.path.join(a.reports, d)
@@ -2794,12 +2972,11 @@ def cmd_flaky(a):
                 " too, or move its folder out, so its evidence isn't lost" % (folder, d, a.input))
         wf_ = line_of(by_id[int(d)])[0]
         got = failed_tests(folder, wf_, identities, a.short)
-        if got is not None:
-            # Attempts with a report read, and attempt folders, for the complete-rerun list.
-            attempt_info[int(d)] = (set(got[5]), got[6])
-        if got is None or (not got[0] and not got[1] and got[2]):
+        reported[int(d)] = set(got[5])
+        last[int(d)] = max([last[int(d)]] + list(got[6]))
+        if got[0] is None or (not got[0] and not got[1] and got[2]):
             empty.append(d)
-            not_junit += [os.path.join(d, x) for x in (got or ([], [], []))[2]]
+            not_junit += [os.path.join(d, x) for x in got[2]]
             continue
         reports[int(d)] = got[:2] + (got[5],)
         not_junit += [os.path.join(d, x) for x in got[2]]
@@ -2823,17 +3000,11 @@ def cmd_flaky(a):
         def state(r):
             if r["id"] in fail_set:
                 return "fail"
-            if r["id"] in reports:
-                # A pass separates, except in a rerun: there the report read may be the
-                # passing attempt's alone. A run that failed on another test, in one attempt,
-                # shows this one passing all the same.
-                if t in reports[r["id"]][1] and (r.get("run_attempt") or 1) == 1:
-                    return "pass"
-                # A run with a failure whose reports don't show this test either way (another
-                # suite's report, an empty failed.txt) might have failed it: unknown.
-                return "unread" if run_failed(r) else "none"
-            # A run with a failed attempt whose reports weren't read might have failed the test,
-            # even if a rerun passed; a run with no failure and none read is no evidence.
+            if last[r["id"]] > 1:
+                return "unread"  # the passing attempt's report may have replaced a failure
+            if r["id"] in reports and t in reports[r["id"]][1]:
+                return "pass"  # even when another test failed in this single attempt
+            # A failed run with no report of this test might have failed it.
             return "unread" if run_failed(r) else "none"
         # Between two passes of the test, a stretch whose failures and unread failed runs are
         # all one owner's stands alone.
@@ -2875,13 +3046,9 @@ def cmd_flaky(a):
     several = sorted((b, sorted(n)) for b, n in reused.items() if len(n) > 1)
     # Reruns whose folder holds a report for every attempt: their passes aren't counted (a lost
     # or merged report can't be told apart), but a person can read them.
-    # Listed as a rerun (so its pass isn't counted); its attempts are the latest its listing,
-    # its saved jobs or its attempt folders show, and each must have a report read.
-    last = lambda r, dirs: max([r.get("run_attempt") or 1] + [j.get("run_attempt") or 1 for j in r.get("jobs", [])]
-                               + list(dirs))
     # (Checked by count first: a folder named like attempt-202611241200 is no attempt to list.)
-    complete = sorted(rid for rid, (got_, dirs) in attempt_info.items() if (by_id[rid].get("run_attempt") or 1) > 1
-                      and last(by_id[rid], dirs) <= len(got_) and set(range(1, last(by_id[rid], dirs) + 1)) <= got_)
+    complete = sorted(rid for rid, attempts in reported.items() if 1 < last[rid] <= len(attempts)
+                      and set(range(1, last[rid] + 1)) <= attempts)
     # A failed.txt name no JUnit report shows (a file at the run's root beside reports in a
     # leg's folder, a name spelled otherwise): its failures can't meet a pass of the same test.
     # Per workflow: a JUnit report of another workflow says nothing about these names.
@@ -2895,6 +3062,7 @@ def cmd_flaky(a):
                           "failed_txt_names_no_report_shows": lone, "workflows_with_no_junit_pass_evidence": no_pass,
                           "runs_without_base": sum(1 for r in runs if (r.get("event") or "").startswith("pull_request")
                                                    and not r.get("pull_request_bases")),
+                          "runs_with_multiple_bases": len(multiple_bases),
                           "branches_with_several_pull_requests": [{"branch": b, "pull_requests": n} for b, n in several],
                           "reruns_with_every_attempts_report": complete,
                           "xml_not_junit": not_junit}, indent=2))
@@ -2914,6 +3082,9 @@ def cmd_flaky(a):
         print("  %d pull-request runs have no base recorded (a closed pull request read from saved answers, or"
               " a fork's): each is lined up with its own pull request's runs only, so it can't stand alone;"
               " fetch records the base" % nobase)
+    if multiple_bases:
+        print("  %d pull-request runs have several possible bases: their failures count, but can't stand"
+              " alone, and their passes don't separate other failures" % len(multiple_bases))
     if empty:
         print("  folders with no report in them, counted as unread: %s" % ", ".join(empty[:10]))
     if not_junit:
@@ -2950,15 +3121,16 @@ def cmd_flaky(a):
 # setup-java's, which names its cache: "on the maven-wrapper primary key".
 CACHE_OUTCOMES = [
     (re.compile(r"^\s*key:\s+\S", re.I), "requested"),
-    # setup-java names its cache first: "maven-wrapper cache restored from key". setup-uv says
+    # setup-java names its cache first: "maven-wrapper cache restored from key", and
+    # pnpm/action-setup says "Lockfile verification cache restored from key". setup-uv says
     # "cache restored from GitHub Actions cache with key" ("uv cache restored ..." before v8).
-    (re.compile(r"^\s*(\S+ )?(cache restored from key|restored from cache key"
+    (re.compile(r"^\s*(?:(?:[\w./@-]+|lockfile verification|gradle build) )?(?:cache restored from key|restored from cache key"
                 r"|cache restored from github actions cache with key)\b", re.I), "restore: hit"),
     # setup-node and setup-python name the package manager first: "npm cache is not found".
     # setup-uv: "No GitHub Actions cache found for key".
-    (re.compile(r"^\s*(\S+ )?(cache (is )?not found|no cache found"
+    (re.compile(r"^\s*(?:(?:[\w./@-]+|lockfile verification|gradle build) )?(?:cache (?:is )?not found|no cache found"
                 r"|no github actions cache found for key)\b", re.I), "restore: miss"),
-    (re.compile(r"^\s*cache hit occurred on (the )?(\S+ )?primary key [^,]*, not saving cache\.?\s*$", re.I),
+    (re.compile(r"^\s*cache hit occurred on (?:[^,]*? )?primary key [^,]*, not saving cache\.?\s*$", re.I),
      "save: skipped (exact hit)"),
     (re.compile(r"^\s*cache saved\b", re.I), "save: saved"),
     (re.compile(r"^\s*(failed to save|unable to reserve cache)\b", re.I), "save: failed"),
@@ -2967,15 +3139,27 @@ CACHE_OUTCOMES = [
 # A key ends at a comma or the line's end (actions/cache refuses commas in keys); it may hold spaces.
 KEY = re.compile(r"(?:input keys|key):?\s+([^,]+?)\s*(?:,|$)", re.I)
 SCCACHE = re.compile(r"^\s*(cache hits|cache misses|compile requests)\s+(\d+)\s*$", re.I)
+# From 2.97.0, gh prints no answer that holds a terminal escape sequence unless it is told to,
+# and a job's log holds them: the runner colours each `run:` command it echoes. Only fixed
+# labels and counters are printed here, never log text, so the log is asked for as it is. A
+# gh from before the flag refuses it by name, and is asked again without it.
+RAW_OUTPUT = "--allow-escape-sequences"
 
 
 def cmd_cachelog(a):
-    cmd = ["gh", "api", "--method", "GET", "repos/%s/actions/jobs/%s/logs" % (a.repo, a.job)]
+    cmd = ["gh", "api", RAW_OUTPUT, "--method", "GET", "repos/%s/actions/jobs/%s/logs" % (a.repo, a.job)]
+    what = "the log of job %s" % a.job
     proc()
     try:
-        out = gh_text(cmd, "the log of job %s" % a.job)
-    except subprocess.CalledProcessError:
-        die("could not read the log of job %s" % a.job)
+        try:
+            out = gh_text(cmd, what)
+        except subprocess.CalledProcessError as e:
+            if "unknown flag: " + RAW_OUTPUT not in (e.stderr or ""):
+                raise
+            out = gh_text([x for x in cmd if x != RAW_OUTPUT], what)
+    except subprocess.CalledProcessError as e:
+        status = re.search(r"\bHTTP [1-5][0-9]{2}\b", e.stderr or "")
+        die("could not read %s: %s" % (what, status.group() if status else "gh exited with status %d" % e.returncode))
     except Unread as e:
         die(str(e))
     # Print only fixed outcome labels and counters, never log text.
@@ -3082,6 +3266,13 @@ def cmd_flakebound(a):
 # ---------------------------------------------------------------- main
 
 def main(argv=None):
+    # GitHub names and messages are UTF-8; print them as UTF-8 even when the locale isn't.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError):
+                pass
     p = argparse.ArgumentParser(prog="measure.py", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd")
 

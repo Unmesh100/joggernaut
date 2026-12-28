@@ -42,16 +42,32 @@ CHECK_TOOL = re.compile(
     r"gradle|mvn|bundle|rake|unittest|run-tests?)\b")
 
 
+SUCCESS = r"(?:true|:|(?:exit|return)\s+0|(?:/usr)?/bin/true)(?=\s|[;&|)'\"]|$)"
+FAILURE_HIDER = re.compile(r"(?:\|\|\s*" + SUCCESS + r"|;\s*" + SUCCESS + r"\s*;?\s*['\"]?$)")
+
+
 def swallowed_failures(lines):
-    """`|| true` after a test, lint or build command hides its failure. After
-    `grep`, `git merge-base` and the like it is ordinary shell."""
+    """Flag a successful fallback after a check, including a wrapped shell command."""
     found = []
     stmt = ""
-    for l in lines:
-        s = l.strip()
-        stmt = stmt + " " + s if (s.startswith("||") or stmt.endswith("\\")) else s
-        if re.search(r"\|\|\s*(true\b|:)", s) and CHECK_TOOL.search(stmt):
-            found.append("added || true after a check: " + stmt[:100])
+    for line in lines:
+        s = re.sub(r"(?:^|\s+)#.*$", "", line).strip()
+        if not s:
+            continue
+        if stmt.endswith("\\"):
+            stmt = stmt[:-1].rstrip() + " " + s
+        elif stmt.endswith("||") or s.startswith("||"):
+            stmt += " " + s
+        else:
+            stmt = s
+        for match in FAILURE_HIDER.finditer(stmt):
+            before = stmt[:match.start()].rsplit(";", 1)[-1]
+            # A diff pattern like '*.go' is not a Go command.
+            if re.search(r"(?:^|\s)(?:git\s+(?:diff|merge-base)|grep)\s", before) and "|" not in before and "&&" not in before:
+                continue
+            if CHECK_TOOL.search(before):
+                found.append("added a failure-hiding suffix after a check: " + stmt[:100])
+                break
     return found
 
 

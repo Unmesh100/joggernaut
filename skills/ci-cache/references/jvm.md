@@ -11,8 +11,9 @@ every step here, and each change is its own pull request.
 Note how the workflow caches today: `gradle/actions/setup-gradle`,
 `actions/setup-java` with `cache: gradle` or `cache: maven`, an
 `actions/cache` step over `~/.gradle` or `~/.m2`, or nothing. `measure.py
-cachelog` doesn't read setup-gradle's own log lines; take its outcome from
-the job summary setup-gradle writes, or record it as unknown.
+cachelog` doesn't read setup-gradle's own log lines, and GitHub's API
+doesn't serve job summaries: record setup-gradle's outcome as unknown
+unless a person reads the job summary it writes.
 
 Leave a build out of this recipe, for a person, where a restored cache could
 change what gets built and tested:
@@ -52,6 +53,8 @@ change what gets built and tested:
 
 In a job that already uses `actions/setup-java`, its `cache: maven` input
 caches `~/.m2/repository`, keyed on the build files (setup-java README).
+From v6 the same input also caches the JDK it downloads, as its own cache
+entry, unless the job sets `cache-jdk: false`.
 Adding setup-java to a job that gets Java elsewhere is a person's call: it
 writes its own `~/.m2/settings.xml` by default. Read the pinned version's docs for
 anything else the input turns on, and keep the rest of the job as it
@@ -68,10 +71,11 @@ found up to date.
 
 As their authors reported them; we didn't reproduce them.
 
-- Acecore's DaysChat Android job, one pair of runs on one commit with a
+- Acecore measured the DaysChat Android job twice on one commit with a
   pull-request cache: "16 minutes 20 seconds on the initial run and 6
   minutes 16 seconds on the rerun", the restore taking 62 seconds; the
-  rerun also reused 194 Gradle tasks.
+  rerun also reused 194 Gradle tasks. This pair cannot tell us how much
+  time a dependency cache alone would save.
 - Picnic, on TeamCity with Maven's build cache extension, in a best case
   the post calls rare: "Instead of 10 minutes 4 seconds, the build that
   was fully cached took only 1 minute 22 seconds".

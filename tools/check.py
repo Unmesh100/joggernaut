@@ -21,6 +21,11 @@ def err(msg):
     errors.append(msg)
 
 
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 def frontmatter(text):
     if not text.startswith("---\n"):
         return None, text
@@ -57,8 +62,8 @@ def check_skills():
     skills = sorted(glob.glob("skills/*/SKILL.md"))
     if not skills:
         err("no skills found")
-    measure = open("skills/ci-measure/scripts/measure.py").read()
-    rules = rules_block("snippets/AGENTS.md", open("snippets/AGENTS.md").read())
+    measure = read_text("skills/ci-measure/scripts/measure.py")
+    rules = rules_block("snippets/AGENTS.md", read_text("snippets/AGENTS.md"))
 
     def check_rules(path, text):
         block = rules_block(path, text)
@@ -68,10 +73,10 @@ def check_skills():
     if not os.path.isfile("AGENTS.md"):
         err("AGENTS.md: missing file")
     else:
-        check_rules("AGENTS.md", open("AGENTS.md").read())
+        check_rules("AGENTS.md", read_text("AGENTS.md"))
     for path in skills:
         d = os.path.basename(os.path.dirname(path))
-        text = open(path).read()
+        text = read_text(path)
         fm, body = frontmatter(text)
         if fm is None:
             err("%s: missing or malformed frontmatter" % path)
@@ -95,36 +100,43 @@ def check_skills():
             err("%s: over 500 lines" % path)
         check_rules(path, text)
         mp = os.path.join(os.path.dirname(path), "scripts", "measure.py")
-        if "measure.py" in body:
-            if not os.path.exists(mp):
-                err("%s: mentions measure.py but has no scripts/measure.py" % path)
-            elif open(mp).read() != measure:
-                err("%s differs from skills/ci-measure/scripts/measure.py" % mp)
+        if "measure.py" in body and not os.path.exists(mp):
+            err("%s: mentions measure.py but has no scripts/measure.py" % path)
         ev = os.path.join(os.path.dirname(path), "references", "evidence.md")
         if not os.path.exists(ev):
             err("%s: no references/evidence.md" % path)
         for ref in re.findall(r"`(references/[\w.-]+|scripts/[\w.-]+)`", body):
             if not os.path.exists(os.path.join(os.path.dirname(path), ref)):
                 err("%s: refers to missing %s" % (path, ref))
-    guide = open("skills/ci-measure/references/measuring.md").read()
+    # Every copy must match the source, whether or not the skill's prose mentions it.
+    for mp in sorted(glob.glob("skills/*/scripts/measure.py")):
+        if read_text(mp) != measure:
+            err("%s differs from skills/ci-measure/scripts/measure.py" % mp)
+    guide = read_text("skills/ci-measure/references/measuring.md")
     for g in glob.glob("skills/*/references/measuring.md"):
-        if open(g).read() != guide:
+        if read_text(g) != guide:
             err("%s differs from skills/ci-measure/references/measuring.md" % g)
     for d in glob.glob("skills/*/"):
         if not os.path.exists(d + "references/measuring.md"):
             err("%s has no references/measuring.md" % d)
     snippet = "skills/ci-guard/references/agents-snippet.md"
-    if open(snippet).read() != open("snippets/AGENTS.md").read():
+    if read_text(snippet) != read_text("snippets/AGENTS.md"):
         err("%s differs from snippets/AGENTS.md" % snippet)
 
 
 def check_evidence():
     for path in glob.glob("skills/*/references/evidence.md"):
-        for line in open(path):
-            if not line.startswith("| [") :
+        for line in read_text(path).splitlines():
+            row = line.strip()
+            if not row.startswith("|"):
                 continue
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            if not re.match(r"^\[.+\]\(https://[^)\s]+\)$", cells[0]):
+            cells = [c.strip() for c in row[1:].removesuffix("|").split("|")]
+            if cells == ["Source", "What it reports", "Grade"] or all(re.fullmatch(r":?-+:?", c) for c in cells):
+                continue  # table header and divider rows
+            if len(cells) != 3:
+                err("%s: expected a source, claim and grade in the evidence row" % path)
+                continue
+            if not re.fullmatch(r"\[[^]]+\]\(https://[^)\s]+\)", cells[0]):
                 err("%s: source cell needs one https link: %s" % (path, cells[0][:60]))
             if cells[-1] not in ("A", "B", "C", "D"):
                 err("%s: grade must be A-D: %s" % (path, cells[-1]))
@@ -142,6 +154,7 @@ LEAKS = [
     (re.compile(r"\bxox[abp]-[A-Za-z0-9-]{10,}"), "a Slack token"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "a private key"),
     (re.compile(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"), "a private IP address"),
+    (re.compile(r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"), "a private IP address"),
     (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "a private IP address"),
     (re.compile(r"\b[\w.+-]+@(?!example\.)[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b"), "an email address"),
     (re.compile(r"\b[\w-]+\.(internal|corp|lan)\b"), "an internal hostname"),
@@ -155,8 +168,6 @@ def check_leaks():
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for f in files:
             path = os.path.join(root, f)
-            if path == "./tools/check.py":
-                continue
             try:
                 text = open(path, encoding="utf-8").read()
             except (UnicodeDecodeError, OSError):
@@ -171,12 +182,18 @@ def check_manifests():
     import json
     for p in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", "gemini-extension.json"):
         try:
-            json.load(open(p))
+            json.loads(read_text(p))
         except Exception as e:  # noqa: BLE001
             err("%s: %s" % (p, e))
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError):
+                pass
     check_skills()
     check_evidence()
     check_manifests()
