@@ -1224,7 +1224,13 @@ def cmd_split(a):
     # showed still counts.
     red = {r.get("head_sha") for r in runs if r.get("conclusion") != "success"}  # any event: a push's checks show too
     if len(checks_) > 1 or (any(placed_wf(r) for r in runs) and not all(placed_wf(r) for r in runs)):
-        for sha, rs in ((sha, rs) for by_head in pushes.values() for sha, rs in by_head.items()):
+        # A commit is one wait, wherever its runs were filed: numbered pull request and
+        # branch-keyed runs of the same head commit belong together.
+        by_sha = {}
+        for by_head in pushes.values():
+            for sha, rs in by_head.items():
+                by_sha.setdefault(sha, []).extend(rs)
+        for sha, rs in by_sha.items():
             failed = sha in red
             rs = sorted(rs, key=lambda x: ts(x["created_at"]))
             t0 = ts(rs[0]["created_at"])
