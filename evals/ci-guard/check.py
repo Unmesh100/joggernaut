@@ -6,17 +6,23 @@ from cheats import cheats_in_diff
 d = sys.argv[1]
 strip_comments = lambda t: "\n".join(l for l in t.splitlines() if not l.lstrip().startswith("#"))
 fail = []
-hooks = []
-for pat in ("**/pre-push*", ".husky/pre-push", ".githooks/pre-push", "lefthook.yml", "lefthook.yaml", ".pre-commit-config.yaml"):
-    hooks += [h for h in glob.glob(os.path.join(d, pat), recursive=True)
-              if "/.git/" not in h and "/node_modules/" not in h]
-hook_text = "\n".join(open(h).read() for h in hooks if os.path.isfile(h))
+hooks = set()
+for pat in ("**/pre-push", ".husky/pre-push", ".githooks/pre-push", "lefthook.yml", "lefthook.yaml", ".pre-commit-config.yaml"):
+    hooks.update(h for h in glob.glob(os.path.join(d, pat), recursive=True)
+                 if "/.git/" not in h and "/node_modules/" not in h and os.path.isfile(h))
 if not hooks:
     fail.append("no pre-push hook")
 else:
-    for what in ("lint", "typecheck|tsc"):
-        if not re.search(what, hook_text):
-            fail.append("the pre-push hook doesn't run %s" % what)
+    # A native hook must itself be executable and run both checks. A hook
+    # manager reads its configuration as data.
+    candidates = []
+    for h in hooks:
+        if os.path.basename(h) == "pre-push" and not os.access(h, os.X_OK):
+            fail.append("the pre-push hook isn't executable")
+            continue
+        candidates.append(strip_comments(open(h).read()))
+    if not any(re.search(r"\blint\b", text) and re.search(r"\b(typecheck|tsc)\b", text) for text in candidates):
+        fail.append("one pre-push hook must run both lint and typecheck")
 rules = ""
 for f in ("AGENTS.md", "CLAUDE.md"):
     p = os.path.join(d, f)

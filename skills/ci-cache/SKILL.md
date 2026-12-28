@@ -115,14 +115,22 @@ in `references/measuring.md`.
       a key that ends in a new run id (or commit) has no exact match yet,
       so the run saves a fresh copy (unless the job fails or can't write),
       and a `restore-keys` prefix restores the newest one; CloudX fixed its
-      cache with the run id, RemitAid with the commit SHA. Such caches grow:
+      cache with the run id, RemitAid with the commit SHA. Jobs in a run
+      share its id, so include the job and matrix leg in both the key and
+      its restore prefix (see 3). Such caches grow.
       CloudX had to prune its Go cache, and storage above the included 10 GB
       is billed, so raising the cap is the person's call; where the cap is already raised, a change that saves more caches can raise the bill with no setting changed, so check the cap and usage first and ask.
-   3. **Parallel jobs share one key** (the same key, scope and cached paths). The first job to save the key wins,
-      because a saved cache can't be changed (GitHub docs), and it may hold
-      only what that job built (setup-go's own docs warn of this race for
-      parallel builds; CloudX and RemitAid both hit it). Fix: one key per job, for example a job-name
-      prefix.
+   3. **Parallel jobs share a key or restore prefix.** Check jobs with
+      the same cache scope and paths. When they save to one key, the
+      first writer wins. Its cache may contain only what that job built.
+      The setup-go docs warn of this race, which CloudX and RemitAid hit.
+      Even if each job saves to a different key, a shared `restore-keys`
+      prefix can restore another job's output. GitHub takes the newest
+      partial match in the search scope. Read the workflow to check
+      prefixes. `cachelog` hashes full keys and can't show this overlap.
+      Give each job and matrix leg a distinct prefix, such as
+      `go-linux-test-` and `go-linux-lint-`, and start its key with that
+      prefix. Check that neither prefix matches the other's keys.
    4. **The cache cap evicts entries.** A repository's caches share one cap
       (10 GB unless raised; storage used above the included amount is billed), and past it GitHub deletes
       the least recently used first; anything unused for 7 days (the
@@ -146,10 +154,14 @@ in `references/measuring.md`.
       tool's own count in the build log: Gradle's last lines (tasks
       executed, from cache, up to date), Bazel's process summary (its
       cache-hit counts against processes run), Turborepo's `Cached:` line,
-      Nx's per-task cache marks. Then take a cacheable
-      task that ran again on an existing rerun of the same commit, and
-      compare its keys across the two runs, where the runs kept them. If
-      the keys differ, find the input that differs by its hashes, where
+      or Nx's per-task cache marks. In Nx's static summary, look for
+      `Nx read the output from the cache` and record how many tasks
+      it names out of the total. Pick a cacheable task that ran again.
+      Compare its keys on an existing rerun of the same commit to find
+      volatile inputs such as timestamps. To find unrelated files in
+      the key, as at Slack, compare two commits where those files changed
+      but the task's sources stayed the same. If the keys differ,
+      find the input that differs by its hashes, where
       the runs recorded them (Gradle's `-Dorg.gradle.caching.debug=true`,
       Turborepo summaries, Bazel's execution logs, as each tool's docs
       say); otherwise leave the cause unconfirmed. Report only which

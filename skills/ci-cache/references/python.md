@@ -12,9 +12,12 @@ constraints, `pyproject.toml` and lock files (setup-uv's caching docs).
 Which events its default, `enable-cache: auto`, caches on depends on the
 version pinned; read that version's docs, and keep any events it or the
 workflow leaves out of the cache left out. `prune-cache: true` drops
-pre-built wheels and keeps those built from source. `SKILL.md` step 3's
-checks apply as to any cache. Leave out a job that runs unpinned tools
-with `uvx`, or installs from a `--find-links` folder whose wheels are
+pre-built wheels and keeps those built from source. The default key
+leaves out system libraries those wheels linked against. If a library
+changes, change the key too or leave the cache off. Apply the checks in
+step 3 of `SKILL.md`. `cachelog` labels setup-uv's "No GitHub Actions
+cache found for key" as a miss. Leave out jobs that run unpinned tools
+with `uvx` or install from a `--find-links` folder whose wheels are
 rebuilt under the same names: a restored cache can keep an older tool or
 wheel than a fresh run would use.
 
@@ -26,7 +29,9 @@ step 3's checks (cost included), kept only if step 5 says it pays.
 Swapping pip for uv changes how packages are found, built and checked, so
 it is a person's call. uv's docs list where the two differ: they can
 resolve the same requirements differently; uv reads none of pip's settings
-(`pip.conf`, `PIP_*`) and has its own (`uv.toml`, `[tool.uv]`, `UV_*`); it
+(`pip.conf`, `PIP_*`) and has its own (`uv.toml`, `[tool.uv]`, `UV_*`).
+A new `uv venv` is unseeded by default. Check whether the job depends on
+`pip` or `setuptools` being present. With multiple indexes, uv
 takes a package's versions from the first index that has it; it checks
 only the hashes given unless told `--require-hashes`, where pip requires a
 hash for every package once any requirement carries `--hash`; it treats
@@ -39,7 +44,10 @@ Give the person:
   step times, as a ceiling on what the swap can save (part of that time
   can be compiling a package under either installer);
 - which of the differences above apply to this job: its requirements (a
-  complete, exact set, or ranges), its index settings and its hashes;
+  complete, exact set, or ranges), its index settings, its hashes, and
+  whether any other step still uses `setup-python`'s `cache: pip`. Remove
+  that input when the last pip install goes away. The post step in
+  setup-python v5 can fail if the pip cache directory is missing.
 - that `astral-sh/setup-uv` is a new third-party action, and the uv
   version it would pin.
 

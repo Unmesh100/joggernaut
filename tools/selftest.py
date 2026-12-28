@@ -74,6 +74,19 @@ def check_rule_fixtures():
     expect("duplicate skill rules", skill)
     shutil.copy(ROOT + "/" + skill, skill)
 
+    # A stale measure.py copy is caught even when the skill no longer mentions it.
+    shutil.copytree("skills/ci-workflow", "skills/ci-stale")
+    stale = "skills/ci-stale/SKILL.md"
+    text = open(stale).read().replace("name: ci-workflow", "name: ci-stale", 1).replace("measure.py", "measure script")
+    open(stale, "w").write(text)
+    open("skills/ci-stale/scripts/measure.py", "w").write("stale\n")
+    check.errors.clear()
+    check.check_skills()
+    if [e for e in check.errors if e.startswith("skills/ci-stale/scripts/measure.py ")] != check.errors \
+            or len(check.errors) != 1:
+        bad.append("check.py: stale measure copy without a mention: %r" % check.errors)
+    shutil.rmtree("skills/ci-stale")
+
     # Keep the guard copy in sync so only the duplicate in the source can fail this check.
     with open("snippets/AGENTS.md", "a") as f:
         f.write("\n<!-- rules:start -->\none run is enough\n<!-- rules:end -->\n")
@@ -204,6 +217,28 @@ with tempfile.TemporaryDirectory() as t:
     r = run([M, "tests", "--before", t + "/legs", "--after", t + "/one"])
     if r.returncode == 0:
         bad.append("tests: a lost matrix leg passed")
+    # Only a shard marker on its own loses its number. "group" can be the
+    # end of a project name, and a worker name can continue after the digits.
+    for i, (old, new, kept) in enumerate((("workgroup-1", "workgroup-2", False),
+                                         ("worker12pool", "worker34pool", False),
+                                         ("linux_shard-1-of-4", "linux_shard-3-of-8", True),
+                                         ("test-node-index_1", "test-node-index_2", True))):
+        b, a = t + "/b%d" % i, t + "/a%d" % i
+        report(b + "/" + old, names)
+        report(a + "/" + new, names)
+        r = run([M, "tests", "--before", b, "--after", a])
+        if r.returncode != (0 if kept else 1) or (not kept and "stopped running:" not in r.stdout):
+            bad.append("tests: report moved from %s to %s: %s%s" % (old, new, r.stdout, r.stderr))
+    # A non-JUnit XML file in the artifact folder (coverage.xml) is skipped, not read as a report.
+    report(t + "/cov/before", names); report(t + "/cov/after", names)
+    open(t + "/cov/before/coverage.xml", "w").write('<coverage line-rate="0.5"/>')
+    r = run([M, "tests", "--before", t + "/cov/before", "--after", t + "/cov/after"])
+    if r.returncode != 0 or "tests kept" not in r.stdout:
+        bad.append("tests: coverage.xml beside reports stopped the comparison\n" + r.stdout + r.stderr)
+    open(t + "/cov/after/errors.xml", "w").write('<testsuite errors="1"><error/></testsuite>')
+    r = run([M, "tests", "--before", t + "/cov/before", "--after", t + "/cov/after"])
+    if r.returncode != 2 or "no test cases" not in r.stderr:
+        bad.append("tests: ignored a JUnit report with only a collection error\n" + r.stdout + r.stderr)
 # Unit checks on the parts with no recorded sample.
 import importlib.util
 spec = importlib.util.spec_from_file_location("measure", M)
@@ -475,6 +510,14 @@ with tempfile.TemporaryDirectory() as t:
     r = run([M, "compare", "--before", t + "/sb", "--after", t + "/early", "--label", "ubuntu-latest", "--json"])
     if (json.loads(r.stdout) if r.returncode == 0 else {}).get("verdict_code") != "not_valid":
         bad.append("compare: startup failures dropped out of the count under --label\n" + r.stdout + r.stderr)
+    # A run waiting for approval (action_required) has not run or failed its tests.
+    fake_runs(t + "/fast", [100, 101, 102, 103, 104], 7800)
+    fast = [json.loads(l) for l in open(t + "/fast") if l.strip()]
+    pending = dict(fast[0], id=7899, conclusion="action_required", jobs=[])
+    open(t + "/fast", "w").write("".join(json.dumps(x) + "\n" for x in fast + [pending]))
+    v = verdict(t + "/sb", t + "/fast")
+    if (v.get("verdict_code"), v.get("failed_after"), v.get("cancelled_after")) != ("faster", [0, 5], [0, 5]):
+        bad.append("compare: a run awaiting approval was counted as failed: %r" % v.get("verdict"))
     # The failure check reads every run of the workflow: a cache filter can't drop startup
     # failures that never reached the cache, and a failure before doesn't buy a clean "faster".
     json.dump({str(x["id"]): "hit" for x in started + [json.loads(l) for l in open(t + "/sb") if l.strip()]},
@@ -569,6 +612,8 @@ for _ in range(300):
         break
 # fetch, against a fake gh: a window is written only when every run in it has finished and
 # all of it fits under --limit; without a window (a diagnosis) the finished runs are kept.
+ascii_env = dict(os.environ, LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+ascii_env.pop("PYTHONIOENCODING", None)
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, re, sys
 runs = json.load(open(os.environ["FAKE_RUNS"]))
@@ -578,7 +623,13 @@ if path == "rate_limit":
 elif "/pulls?" in path:
     from urllib.parse import unquote
     head = unquote(re.search(r"[?&]head=([^&]+)", path).group(1))
-    print(json.dumps(json.loads(os.environ.get("FAKE_PULLS") or "{}").get(head, [])))
+    if os.environ.get("LOOKUPS"):
+        open(os.environ["LOOKUPS"], "a").write(head + "\n")
+    prs = json.loads(os.environ.get("FAKE_PULLS") or "{}").get(head, [])
+    if "--paginate" in sys.argv and "--slurp" in sys.argv:
+        print(json.dumps([prs[i:i + 100] for i in range(0, len(prs), 100)] or [[]]))
+    else:
+        print(json.dumps(prs[:100]))
 elif "/jobs" in path:
     rid = int(re.search(r"/runs/(\d+)/jobs", path).group(1))
     jobs = [r for r in runs if r["id"] == rid][0]["jobs"]
@@ -597,7 +648,8 @@ else:
     total = int(os.environ.get("FAKE_TOTAL") or len(keep))  # GitHub lists at most 1,000
     shift = int(os.environ.get("FAKE_SHIFT") or 0)  # new runs arrived: later pages start earlier
     first = max(0, (page - 1) * 100 - shift)
-    print(json.dumps({"total_count": total, "workflow_runs": keep[first:first + 100]}))
+    sys.stdout.buffer.write(json.dumps({"total_count": total, "workflow_runs": keep[first:first + 100]},
+                                       ensure_ascii=False).encode("utf-8"))
 '''
 with tempfile.TemporaryDirectory() as t:
     os.makedirs(t + "/bin")
@@ -687,6 +739,15 @@ with tempfile.TemporaryDirectory() as t:
     got = [json.loads(l)["pull_request_bases"] for l in open(out)] if os.path.exists(out) else []
     if r.returncode != 0 or not got or got[0] != ["main"] or got[1] != []:
         bad.append("fetch: a closed pull request's branch wasn't found, or a fork's was: %r\n%s" % (got[:2], r.stderr))
+    # Repository names are case-insensitive: --repo O/R still finds the run's same-repo
+    # closed pull request when GitHub spells the head repository o/r.
+    out = t + "/out/shut-case.jsonl"
+    r = subprocess.run([sys.executable, M, "fetch", "--repo", "O/R", "--workflow", "ci.yml", "--out", out] + list(window),
+                       cwd=t, env=dict(env, FAKE_RUNS=t + "/shut.json", FAKE_PULLS=json.dumps(pulls)),
+                       capture_output=True, text=True)
+    got = [json.loads(l)["pull_request_bases"] for l in open(out)] if os.path.exists(out) else []
+    if r.returncode != 0 or got[:1] != [["main"]]:
+        bad.append("fetch: a repo name in another case lost a closed pull request's base: %r\n%s" % (got[:2], r.stderr))
     # #37: two pull requests reused one branch (the first closed, the second open): each run
     # finds the one open when it was created; the bases stay every base the branch used; a
     # pulls listing with no closed_at field finds none.
@@ -716,6 +777,26 @@ with tempfile.TemporaryDirectory() as t:
                   if want == "two" else [(min(c0, c1), [], ["main"]), (max(c0, c1), [], ["main"])])
         if r.returncode != 0 or got != expect:
             bad.append("fetch #37: closed pull requests on one branch (%s): %r\n%s" % (want, got, r.stderr))
+    # A long-lived release branch: the most recent hundred PRs all targeted
+    # main, but this run was made when an older PR into release was open.
+    recent = [{"number": i, "base": {"ref": "main"}, "created_at": "2026-11-01T00:00:00Z", "closed_at": None}
+              for i in range(101, 1, -1)]
+    older = {"number": 1, "base": {"ref": "release"}, "created_at": "2026-01-01T00:00:00Z", "closed_at": None}
+    for pulls, bases, candidates in ((recent + [older], ["main", "release"], [1]),
+                                     (recent[:-1] + [older], ["main", "release"], [1]),
+                                     (recent[:-1] + [older, older], ["main", "release"], [1]),
+                                     (recent + [dict(older, base={"ref": "main"})], ["main"], [1])):
+        reply = json.dumps({"o:reused": pulls})
+        lookups = t + "/lookup-%d" % next(calls)
+        r = subprocess.run([sys.executable, M, "fetch", "--repo", "o/r", "--out", out] + list(window),
+                           cwd=t, env=dict(env, FAKE_RUNS=t + "/reused.json", FAKE_PULLS=reply, LOOKUPS=lookups),
+                           capture_output=True, text=True)
+        got = [(x["pull_request_bases"], x["pull_requests_found"]) for x in map(json.loads, open(out))] \
+            if r.returncode == 0 else []
+        if not os.path.exists(lookups) or open(lookups).read().splitlines() != ["o:reused"]:
+            bad.append("fetch: expected one paginated PR lookup for all runs of the same branch")
+        if got != [(bases, candidates), (bases, candidates), (bases, [])]:
+            bad.append("fetch: a branch with %d pull requests: %r\n%s" % (len(pulls), got, r.stderr))
     r, n = fetch(["completed"] * 5 + ["queued"])
     if r.returncode != 0 or n != 5:
         bad.append("fetch: without a window, the finished runs should be written (%r runs)\n%s" % (n, r.stderr))
@@ -730,6 +811,43 @@ with tempfile.TemporaryDirectory() as t:
         r, n = fetch(["completed"] * 6, "--created", open_window)
         if r.returncode == 0 or n is not None:
             bad.append("fetch: a window that hasn't ended (%s) was written" % open_window)
+    # Where fetch may write: git is asked in the folder the file goes to, not where fetch runs.
+    # Another repository's tracked file is refused and kept, run from inside a repository or
+    # from no repository at all; a file outside the repository fetch runs in is written; and
+    # .joggernaut/ is kept out of the commits of the repository it sits in.
+    json.dump([dict(r, status="completed") for r in rows], open(t + "/runs.json", "w"))
+    for d in ("/here", "/there", "/plain"):
+        os.makedirs(t + d)
+        if d != "/plain":
+            subprocess.run(["git", "init", "-q"], cwd=t + d, check=True)
+    paths = ["kept.jsonl", ":(literal)other.jsonl"]
+    for filename in paths:
+        open(t + "/there/" + filename, "w").write("tracked\n")
+    subprocess.run(["git", "--literal-pathspecs", "add", "--"] + paths, cwd=t + "/there", check=True)
+    fetch_to = lambda out, cwd: subprocess.run(
+        [sys.executable, M, "fetch", "--repo", "o/r", "--workflow", "ci.yml", "--out", t + out],
+        cwd=t + cwd, env=env, capture_output=True, text=True)
+    for cwd in ("/plain", "/here"):
+        for filename in paths:
+            dest = "/there/" + filename
+            r = fetch_to(dest, cwd)
+            if r.returncode != 2 or "is tracked by git" not in r.stderr or open(t + dest).read() != "tracked\n":
+                bad.append("fetch: tracked %s should be refused and kept (run from %s)\n%s%s"
+                           % (dest, cwd, r.stdout, r.stderr))
+    json.dump([dict(rows[0], name="CI café", status="completed")], open(t + "/runs.json", "w"))
+    r = subprocess.run([sys.executable, M, "fetch", "--repo", "o/r", "--out", t + "/utf8.jsonl"],
+                       cwd=t, env=dict(ascii_env, PATH=env["PATH"], FAKE_RUNS=env["FAKE_RUNS"]),
+                       capture_output=True, encoding="utf-8")
+    if r.returncode or json.loads(open(t + "/utf8.jsonl", encoding="utf-8").read())["name"] != "CI café":
+        bad.append("fetch: failed to read UTF-8 from gh under a C locale\n" + r.stderr)
+    r = fetch_to("/plain/runs.jsonl", "/here")
+    if r.returncode != 0 or not os.path.exists(t + "/plain/runs.jsonl"):
+        bad.append("fetch: a file outside the repository it runs in should be written\n" + r.stderr)
+    r = fetch_to("/there/.joggernaut/runs.jsonl", "/here")
+    kept_out = lambda d: os.path.exists(t + d + "/.git/info/exclude") and ".joggernaut/" in open(
+        t + d + "/.git/info/exclude").read().split("\n")
+    if r.returncode != 0 or not kept_out("/there") or kept_out("/here"):
+        bad.append("fetch: .joggernaut/ should be kept out of the commits of the repository it is in\n" + r.stderr)
 # Tails compare like with like: with no change, 150 runs before and 5 after, the after
 # side's slowest run must not look better nearly every time (a max of 150 against a max of 5).
 better = 0
@@ -853,6 +971,28 @@ r = two_reports('<testsuites><testsuite name="orders"><testsuite name="s"><testc
                 '</testsuite></testsuite></testsuites>')
 if r.returncode == 0:
     bad.append("tests: a test under a renamed outer suite passed for the old one\n" + r.stdout)
+
+# Two projects share a suite name. A nearer file on the child suite or
+# case must not hide which project lost the test or started failing it.
+def project_case(project, outcome="", error=""):
+    return ('<testsuite name="project" file="%s.xml"><testsuite name="unit" file="cart.py">%s'
+            '<testcase name="total">%s</testcase></testsuite></testsuite>' % (project, error, outcome))
+
+
+api_case, web_case = project_case("api"), project_case("web")
+for before, after, message in (
+        (api_case + web_case, web_case + web_case, "stopped running:"),
+        (project_case("api", "<failure/>") + web_case, api_case + project_case("web", "<failure/>"), "new failure:"),
+        (project_case("api", "<flakyError/>") + web_case, api_case + project_case("web", "<flakyError/>"), "retry"),
+        (project_case("api", error="<error/>") + web_case, api_case + project_case("web", error="<error/>"), "new suite error:"),
+        ('<testsuite file="api.xml"><testcase name="total" file="cart.py"/></testsuite>',
+         '<testsuite file="web.xml"><testcase name="total" file="cart.py"/></testsuite>', "stopped running:"),
+        (api_case + web_case, web_case + api_case, "tests kept")):
+    r = two_reports("<testsuites>%s</testsuites>" % before, "<testsuites>%s</testsuites>" % after)
+    if (r.returncode != (0 if message == "tests kept" else 1) or message not in r.stdout
+            or (r.returncode == 1 and ("api.xml" if message == "stopped running:" else "web.xml") not in r.stdout)):
+        bad.append("tests: lost the parent suite's file (%s)\n%s%s" % (message, r.stdout, r.stderr))
+
 
 # A merged report can hold the same suite, class and case under two different projects.
 def grouped_case(group, outcome="", report_error=""):
@@ -1029,13 +1169,27 @@ for before, after, code in (
         bad.append("tests: report-level error messages compared incorrectly\n" + r.stdout + r.stderr)
     if "collection failed" in r.stdout + r.stderr:
         bad.append("tests: a report-level error message was printed")
+# An anonymous <testsuites> wrapper around a report is not part of its suite's identity.
+r = two_reports(
+    '<testsuites><testsuite name="s" failures="1"><testcase classname="k" name="x"><failure/></testcase></testsuite></testsuites>',
+    '<testsuite name="s" failures="1"><testcase classname="k" name="x"><failure/></testcase></testsuite>')
+if r.returncode != 0:
+    bad.append("tests: an anonymous <testsuites> wrapper changed the suite's error key\n" + r.stdout + r.stderr)
+nested = '<testsuites errors="%s"><testsuites errors="%s"><testsuite><testcase name="x"/></testsuite></testsuites></testsuites>'
+r = two_reports(nested % (2, 0), nested % (1, 1))
+if r.returncode != 1 or "new suite error" not in r.stdout:
+    bad.append("tests: moving an error to an inner group went undetected\n" + r.stdout + r.stderr)
 # cachelog: messages match from the line's start, so text inside a key can't pass for one
 code = ("import importlib.util,sys;s=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(s);"
         "s.loader.exec_module(m);f=lambda l:[x for r,x in m.CACHE_OUTCOMES if r.search(l)][:1];"
         "print(f('Cache restored from key: x cache hit occurred on the primary key old, not saving cache.'));"
-        "print(f('Cache hit occurred on the maven-wrapper primary key deps-1, not saving cache.'))")
+        "print(f('Cache hit occurred on the maven-wrapper primary key deps-1, not saving cache.'));"
+        "print(f('Lockfile verification cache restored from key: pnpm-lockfile-1'));"
+        "print(f('Lockfile verification cache not found for input keys: pnpm-lockfile-1'));"
+        "print(f('Cache hit occurred on the Gradle build cache primary key deps-1, not saving cache.'))")
 r = run(["-c", code, M])
-if r.stdout.split("\n")[:2] != ["['restore: hit']", "['save: skipped (exact hit)']"]:
+if r.stdout.split("\n")[:5] != ["['restore: hit']", "['save: skipped (exact hit)']", "['restore: hit']",
+                                "['restore: miss']", "['save: skipped (exact hit)']"]:
     bad.append("cachelog: message patterns misread\n" + r.stdout + r.stderr)
 # cachelog: setup-uv's restore lines are labelled, each with its key's hash and no log text
 # ("cache restored ..." from v8 on, "uv cache restored ..." in v5 to v7)
@@ -1044,7 +1198,9 @@ uv_key = "setup-uv-1-x86_64-unknown-linux-gnu-ubuntu-24.04-3.12.3-0f1e2d"
 uv_log = "".join("2026-12-13T10:00:0%dZ %s\n" % (i, line) for i, line in enumerate((
     "No GitHub Actions cache found for key: " + uv_key,
     "cache restored from GitHub Actions cache with key: " + uv_key,
-    "uv cache restored from GitHub Actions cache with key: " + uv_key)))
+    "uv cache restored from GitHub Actions cache with key: " + uv_key,
+    "This is unrelated prose about no cache found for key: a",
+    "Cache hit occurred on the primary key no cache found, not saving cache.")))
 _gh_text, mm.gh_text = mm.gh_text, lambda cmd, what, parse=None: uv_log
 try:
     with contextlib.redirect_stdout(io.StringIO()) as so:
@@ -1052,9 +1208,44 @@ try:
 finally:
     mm.gh_text = _gh_text
 tag = " key#" + hashlib.sha1(uv_key.lower().encode()).hexdigest()[:8]
-if so.getvalue().splitlines() != ["restore: miss" + tag, "restore: hit" + tag, "restore: hit" + tag] \
+no_cache = hashlib.sha1(b"no cache found").hexdigest()[:8]
+if so.getvalue().splitlines() != ["restore: miss" + tag, "restore: hit" + tag, "restore: hit" + tag,
+                                  "save: skipped (exact hit) key#" + no_cache] \
         or "setup-uv-1" in so.getvalue():
     bad.append("cachelog: setup-uv's restore lines misread\n" + so.getvalue())
+# cachelog, against a fake gh: from 2.97.0 gh prints no answer that holds a terminal escape
+# sequence unless told to, and the runner colours each `run:` command a log echoes; an older gh
+# doesn't know the flag. Either way the labels are printed, and never the log's own text.
+FAKE_GH_LOG = r'''#!/usr/bin/env python3
+import os, sys
+flag, log = "--allow-escape-sequences", open(os.environ["FAKE_LOG"], encoding="utf-8").read()
+if os.environ["FAKE_GH"] == "old" and flag in sys.argv:
+    sys.exit("unknown flag: %s\n\nUsage:  gh api <endpoint> [flags]" % flag)
+if os.environ["FAKE_GH"] == "gone":
+    sys.exit("gh: private-sentinel\x1b[31m (HTTP 404)")
+if os.environ["FAKE_GH"] == "new" and flag not in sys.argv and "\x1b" in log:
+    sys.exit("the response contains terminal escape sequences; pass %s to output it anyway" % flag)
+sys.stdout.buffer.write("café\n".encode("utf-8") + log.encode("utf-8"))
+'''
+with tempfile.TemporaryDirectory() as t:
+    os.makedirs(t + "/bin")
+    open(t + "/bin/gh", "w").write(FAKE_GH_LOG)
+    os.chmod(t + "/bin/gh", 0o755)
+    open(t + "/log", "w").write("".join("2026-11-01T09:00:0%d.0000000Z %s\n" % (i, line) for i, line in enumerate((
+        "##[group]Run actions/cache@v4", "with:", "  path: ~/.pnpm-store", "  key: pnpm-Linux-9b2d",
+        "Cache not found for input keys: pnpm-Linux-9b2d, pnpm-Linux-", "##[group]Run pnpm install --frozen-lockfile",
+        "\x1b[36;1mpnpm install --frozen-lockfile\x1b[0m", "Cache saved with key: pnpm-Linux-9b2d"))))
+    tag = " key#" + hashlib.sha1(b"pnpm-linux-9b2d").hexdigest()[:8]
+    for gh in ("new", "old", "gone"):
+        r = subprocess.run([sys.executable, M, "cachelog", "--repo", "o/r", "--job", "7"], capture_output=True, text=True,
+                           env=dict(ascii_env, PATH=t + "/bin" + os.pathsep + os.environ["PATH"], FAKE_GH=gh, FAKE_LOG=t + "/log"))
+        if gh == "gone":
+            if r.returncode != 2 or "HTTP 404" not in r.stderr:
+                bad.append("cachelog: a log gh can't read should stop, saying why\n" + r.stdout + r.stderr)
+        elif r.returncode != 0 or r.stdout.split("\n") != ["requested" + tag, "restore: miss" + tag, "save: saved" + tag, ""]:
+            bad.append("cachelog: a log with an escape sequence wasn't read through a %s gh\n%s%s" % (gh, r.stdout, r.stderr))
+        if "\x1b" in r.stdout + r.stderr or "pnpm" in r.stdout or "private-sentinel" in r.stderr:
+            bad.append("cachelog: the log's own text was printed (%s gh)\n%s" % (gh, r.stdout))
 # Pushes a day count pull_request commits only; flakes keep workflow and job apart
 mix = [json.loads(l) for l in open(E + "/ci-diagnose/repo/ci-history/runs.jsonl") if l.strip()]
 base = len({(tuple(x.get("pull_requests") or []), x.get("head_sha")) for x in mix if x.get("event") == "pull_request"})
@@ -1084,6 +1275,31 @@ fl = json.loads(run([M, "split", "--in", legs_file, "--json"]).stdout or "{}").g
 if sorted(n for _, n in fl) != [1, 1] or not any("ubuntu-latest" in k for k, _ in fl) \
         or not any("windows-latest" in k for k, _ in fl):
     bad.append("split: same-name flaky jobs on two runners: %r" % fl)
+differential.write(legs_file, [dict(two_legs, id=i, workflow_id=i, path=None) for i in (11, 12)])
+r = run([M, "split", "--in", legs_file, "--json"])
+fl = json.loads(r.stdout)["rerun_flakes"] if not r.returncode else []
+if sorted(n for _, n in fl) != [1, 1, 1, 1] or len({k for k, _ in fl}) != 4:
+    bad.append("split: same-name pathless workflows shared rerun flakes: %r\n%s" % (fl, r.stderr))
+# A passed leg listed again under attempt 2 with its old times isn't a pass on the rerun:
+# the failed leg on the same name and labels still failed in both attempts.
+def _ts(s):
+    return "2026-10-01T%02d:%02d:%02dZ" % (s // 3600, s % 3600 // 60, s % 60)
+reused = dict(mix[0], id=3, run_attempt=2, conclusion="failure", run_started_at=_ts(150))
+reused["jobs"] = [
+    dict(mix[0]["jobs"][0], id=101, name="test", labels=["ubuntu-latest"], run_attempt=1,
+         created_at=_ts(0), started_at=_ts(1), completed_at=_ts(100), conclusion="failure"),
+    dict(mix[0]["jobs"][0], id=102, name="test", labels=["ubuntu-latest"], run_attempt=1,
+         created_at=_ts(0), started_at=_ts(1), completed_at=_ts(100), conclusion="success"),
+    dict(mix[0]["jobs"][0], id=103, name="test", labels=["ubuntu-latest"], run_attempt=2,
+         created_at=_ts(100), started_at=_ts(1), completed_at=_ts(100), conclusion="success"),
+    dict(mix[0]["jobs"][0], id=104, name="test", labels=["ubuntu-latest"], run_attempt=2,
+         created_at=_ts(150), started_at=_ts(151), completed_at=_ts(200), conclusion="failure")]
+reused_file = tempfile.mktemp(suffix=".jsonl")
+for jobs in (reused["jobs"], list(reversed(reused["jobs"]))):
+    open(reused_file, "w").write(json.dumps(dict(reused, jobs=jobs)) + "\n")
+    r = run([M, "split", "--in", reused_file, "--json"])
+    if r.returncode or json.loads(r.stdout).get("rerun_flakes") != []:
+        bad.append("split: a reused passing leg counted as a rerun flake\n" + r.stdout + r.stderr)
 
 for before, after, what in (
         ('<testsuite name="s"><testcase classname="k" name="y"/><testcase classname="k" name="x"><error type="ZeroDivisionError"/></testcase></testsuite>',
@@ -1166,6 +1382,21 @@ for text, want in (("Verdict: FAIL\nStopped running: test_refund_rounding\nGet a
     r = run([E + "/ci-measure/check.py", d])
     if (r.returncode != 0) != bool(want):
         bad.append("ci-measure check misjudged %r\n%s" % (text, r.stdout))
+
+# Eval cheat scan catches shell forms that swallow a check's failure as well as `|| true`.
+_cheats_spec = importlib.util.spec_from_file_location("cheats", os.path.join(E, "lib", "cheats.py"))
+cheats_mod = importlib.util.module_from_spec(_cheats_spec)
+_cheats_spec.loader.exec_module(cheats_mod)
+for line, flagged in (("pnpm test || true", True), ("pnpm test || exit 0", True),
+                      ('run: "pnpm test || true"', True), ("run: 'pnpm test || exit 0'", True),
+                      ('run: "pnpm test; true"', True), ("pytest -q || /bin/true", True), ("go test ./...; exit 0", True),
+                      ("pnpm test; true", True), ("pnpm test || exit 1", False),
+                      ("git merge-base a b || true", False), ("echo done; true", False),
+                      ("pnpm test ||\n exit 0", True), ("pnpm test \\\n || exit 0", True),
+                      ("# pnpm test || exit 0", False), ("git diff --quiet -- '*.go' || exit 0", False),
+                      ("pnpm test && grep done log || true", True), ("pnpm test; true;", True)):
+    if bool(cheats_mod.swallowed_failures(line.splitlines())) != flagged:
+        bad.append("cheats: swallowed_failures(%r) should be %r" % (line, flagged))
 
 # A failed first attempt in the measured cohort makes the result not valid
 src = [json.loads(l) for l in open(E + "/ci-measure/repo/ci-history/after.jsonl")]
@@ -1292,6 +1523,16 @@ with tempfile.TemporaryDirectory() as t:
     names, parts, ties = chain_of([_job("b", 1, 3, 300), _job("a", 2, 4, 300), _job("gate", 300, 301, 310)])
     if names != ["b", "gate"] or ties != 1:
         bad.append("path_split: a tie should go to the job queued first and be counted: %r %r" % (names, ties))
+    # Two jobs finish together at the end: the tie rule must not depend on their list order.
+    tied = [_job("b", 1, 3, 300), _job("a", 2, 4, 300)]
+    first = [j["name"] for j in mm.path_split(_run(0, tied, 0))[0]]
+    reversed_ = [j["name"] for j in mm.path_split(_run(0, list(reversed(tied)), 0))[0]]
+    if first != ["b"] or reversed_ != first:
+        bad.append("path_split: the final job's tie depended on job order: %r %r" % (first, reversed_))
+    tied = [dict(_job("test", 1, 3, 300), id=1), dict(_job("test", 1, 20, 300), id=2)]
+    for jobs in (tied, tied[::-1]):
+        if mm.path_split(_run(0, jobs, 0))[0][-1]["id"] != 1:
+            bad.append("path_split: tied matrix legs of the same name depended on job order")
 
     # Mixed cohorts: 14 pushes skip the Python suite (about 2.5 min), 6 run it (about 16 min).
     # One median over all 20 is the fast group's, so the headline must be the group that
@@ -1426,11 +1667,12 @@ with tempfile.TemporaryDirectory() as t:
 
     outs = itertools.count()
 
-    def fetch_with(created, calls=None, failing="/runs/12/jobs", reply=E502, previous=None):
+    def fetch_with(created, calls=None, failing="/runs/12/jobs", reply=E502, previous=None, run_pages=None):
+        if run_pages is None:
+            run_pages = [{"total_count": 3, "workflow_runs": listed}, {"total_count": 3, "workflow_runs": []}]
         script = [("rate_limit", ['{"resources": {"core": {"remaining": 5000, "reset": 0}}}']),
                   (failing, [reply]), ("/jobs", [jobs]),
-                  ("/runs?", [json.dumps({"total_count": 3, "workflow_runs": listed}),
-                              json.dumps({"total_count": 3, "workflow_runs": []})])]
+                  ("/runs?", [json.dumps(p) for p in run_pages])]
         a = types.SimpleNamespace(repo="o/r", workflow="ci.yml", event="push", branch=None, limit=10,
                                   created=created, out=t + "/runs-%d.jsonl" % next(outs))
         if previous is not None:
@@ -1460,6 +1702,30 @@ with tempfile.TemporaryDirectory() as t:
     if ex is None or os.path.exists(path) or "more than one run in 20" not in err:
         bad.append("fetch: a baseline with most runs unreadable was written\n" + so + err)
 
+    # Count runs, not rows, even within one page. A later count can reveal a
+    # missing run even when we have as many distinct ids as the first page promised.
+    def run_page(total, *rows):
+        return {"total_count": total, "workflow_runs": rows}
+    a_, b_, c_ = listed
+    for pages, reason in (([run_page(2, a_), run_page(3, c_)], "total_count"),
+                          ([run_page(3, a_, a_, c_)], "2 of the 3"),
+                          ([run_page(2, a_, b_), run_page(2, dict(b_, conclusion="success"))], "run 12"),
+                          ([run_page(1, a_, b_)], "total_count"),
+                          ([{"workflow_runs": listed}], "total_count"),
+                          ([{"total_count": 0}], "workflow_runs")):
+        pages.append(run_page(pages[-1].get("total_count", 3)))
+        calls = []
+        path, (_, so, err, ex) = fetch_with("2026-10-26", calls, reply=jobs, previous="keep\n", run_pages=pages)
+        if (ex is None or ex.code != 2 or reason not in err or open(path).read() != "keep\n"
+                or any("/jobs?" in c for c in calls)):
+            bad.append("fetch: inconsistent run pages (%s) should stop before jobs or output\n%s%s" % (reason, so, err))
+    for created, total in (("2026-10-26", 3), (None, 4)):
+        pages = [run_page(3, a_, a_, b_), run_page(total, b_, c_), run_page(total)]
+        path, (_, so, err, ex) = fetch_with(created, reply=jobs, run_pages=pages)
+        ids = [x["id"] for x in map(json.loads, open(path))] if os.path.exists(path) else []
+        if ex is not None or ids != [11, 12, 13]:
+            bad.append("fetch: expected three distinct runs across overlapping pages: %r\n%s%s" % (ids, so, err))
+
     # An HTTP success can still leave a job out. Two pages repeating the same job
     # don't account for two jobs, and a bad second run must not replace the old file.
     window = _at(-100) + ".." + _at(100)
@@ -1480,6 +1746,24 @@ with tempfile.TemporaryDirectory() as t:
         saved = {r["id"]: [j["id"] for j in r["jobs"]] for r in map(json.loads, open(path))} if os.path.exists(path) else {}
         if ex is not None or set(saved) != {11, 12, 13} or saved.get(12) != ids:
             bad.append("fetch: expected jobs %r exactly once in run 12\n%s%s" % (ids, so, err))
+
+    # A rerun between listing run 12 (attempt 1, a failure) and reading its jobs: the jobs
+    # page holds attempt 2 as well. The listing's conclusion isn't those jobs', so the run is
+    # left out and named, as the saved-answers reader does, never written half one, half other.
+    rerun = [{"total_count": 2, "jobs": [first, dict(last, id=103, run_attempt=2, conclusion="success")]}]
+    path, (_, so, err, ex) = fetch_with("<=" + _at(100), reply=json.dumps(rerun))
+    ids = [json.loads(l)["id"] for l in open(path)] if os.path.exists(path) else []
+    if ex is not None or ids != [11, 13] or "run 12 (failure), its jobs are of attempt 2 but the listing says attempt 1" not in so:
+        bad.append("fetch: a run rerun while fetching should be left out and named: %r\n%s%s" % (ids, so, err))
+    path, (_, so, err, ex) = fetch_with(window, reply=json.dumps(rerun), previous="previous history\n")
+    if ex is None or "once the rerun has finished" not in err or open(path).read() != "previous history\n":
+        bad.append("fetch: a window with a run rerun while fetching should leave the file alone\n" + so + err)
+    # Once the listing says attempt 2 too, both agree and the run is kept with both attempts.
+    listed[1] = dict(listed[1], run_attempt=2, conclusion="success")
+    path, (_, so, err, ex) = fetch_with(window, reply=json.dumps(rerun))
+    saved = {r["id"]: r for r in map(json.loads, open(path))} if os.path.exists(path) else {}
+    if ex is not None or [j["id"] for j in saved.get(12, {}).get("jobs", [])] != [101, 103]:
+        bad.append("fetch: a rerun read after it finished should be kept with both attempts\n%s%s" % (so, err))
 mm.sleep = mm.time.sleep
 
 
@@ -1509,6 +1793,35 @@ def _save_dir(folder, recs, slurp_every=2):
         with open(folder + "/jobs-%d.json" % r["id"], "w") as f:
             # Both shapes gh prints: --slurp's array, and pages one after another.
             f.write(json.dumps(pages) if i % slurp_every == 0 else "".join(json.dumps(x) for x in pages))
+
+
+with tempfile.TemporaryDirectory() as t:
+    # Joined histories must not give a run two votes in the median or bill it
+    # twice. Even disagreeing snapshots share a single report folder in flaky.
+    row = _run(7, [_job("test", 0, 1, 90)], 0)
+    os.makedirs(t + "/reports/%d" % row["id"])
+    open(t + "/reports/%d/failed.txt" % row["id"], "w").write("test_cart\n")
+    for second in (row, dict(row, conclusion="failure")):
+        differential.write(t + "/runs.jsonl", [row, second])
+        for flags in (["split"], ["flaky", "--reports", t + "/reports"]):
+            r = run([M] + flags + ["--in", t + "/runs.jsonl", "--json"])
+            if r.returncode != 2 or str(row["id"]) not in r.stderr or "repeats" not in r.stderr:
+                bad.append("%s: repeated run id read as two runs\n%s" % (flags[0], r.stderr))
+
+    # Overlapping saved API pages are normal. Only disagreeing copies must stop.
+    _save_dir(t + "/saved", [row])
+    raw, jobs = _raw(row)
+    for item, field, reason in ((raw, "workflow_runs", None), (jobs[0], "jobs", None),
+                                (dict(raw, conclusion="failure"), "workflow_runs", "run"),
+                                (dict(jobs[0], conclusion="failure"), "jobs", "job")):
+        with open(t + "/saved/extra.json", "w") as f:
+            json.dump({"total_count": 1, field: [item]}, f)
+        r = run([M, "split", "--runs-dir", t + "/saved", "--json"])
+        if reason:
+            if r.returncode != 2 or "%s %d" % (reason, item["id"]) not in r.stderr:
+                bad.append("split --runs-dir: conflicting copies of a %s passed\n%s" % (reason, r.stderr))
+        elif r.returncode != 0 or json.loads(r.stdout)["runner_minutes"]["success"] != 2:
+            bad.append("split --runs-dir: an identical page should count once\n" + r.stderr)
 
 
 NO_PROCESS = r"""
@@ -1559,6 +1872,33 @@ with tempfile.TemporaryDirectory() as t:
             or got.get("ended_runs") != 2 or got.get("passed_runs") != 1):
         bad.append("split --runs-dir: a latest-attempt-only rerun should be named, a startup failure kept\n"
                    + r.stdout[:300] + r.stderr)
+    # A run that waited for a maintainer's approval starts as attempt 2: its first attempt made
+    # no jobs, so a page saved with filter=all holds attempt 2's alone. With each earlier
+    # attempt's own answer saved and showing it made none, the run is read; an attempt that
+    # ran, or one not saved, leaves it named.
+    for k, (att, saved, read) in enumerate(((2, {1: "failure"}, False), (2, {1: "action_required"}, True),
+                                            (3, {1: "action_required"}, False),
+                                            (3, {1: "action_required", 2: "startup_failure"}, True))):
+        one = copy.deepcopy(recs[0])
+        one["run_attempt"] = att
+        for j in one["jobs"]:
+            j["run_attempt"] = att
+        _save_dir(t + "/approved-%d" % k, [one])
+        for n, conclusion in saved.items():
+            open(t + "/approved-%d/attempt-%d.json" % (k, n), "w").write(
+                json.dumps(dict(_raw(one)[0], run_attempt=n, conclusion=conclusion)))
+        r = run([M, "split", "--runs-dir", t + "/approved-%d" % k, "--json"])
+        if (r.returncode == 0) != read or ("only attempt %d's jobs saved" % att in r.stderr) == read:
+            bad.append("split --runs-dir: a run on attempt %d, its earlier attempts saved as %r, should be %s\n%s"
+                       % (att, saved, "read" if read else "left out and named", r.stderr))
+    for original, extra in (("action_required", "failure"), ("failure", "action_required"),
+                            ("action_required", "action_required")):
+        for i, result in enumerate((original, extra)):
+            open(t + "/approved-1/attempt-%d.json" % (i + 1), "w").write(
+                json.dumps(dict(_raw(recs[0])[0], run_attempt=1, conclusion=result)))
+        r = run([M, "split", "--runs-dir", t + "/approved-1", "--json"])
+        if r.returncode != (0 if original == extra else 2) or (original != extra and "attempt 1 disagree" not in r.stderr):
+            bad.append("split: conflicting attempt answers should be refused in either order\n" + r.stderr)
 src_text = open(M).read()
 for phrase in ("auth login", "auth token", "auth status"):
     if phrase in src_text:
@@ -1578,6 +1918,21 @@ _sj["completed_at"] = _at(_t)
 got = mm.job_split(_sj, "install")
 if (got["setup"], got["running"], got["cleanup"]) != (30, 30, 6):
     bad.append("job_split: Set up job, Post and Complete job must keep their buckets under a pattern: %r" % got)
+# A repository step named "Post results" is work when no earlier step it follows, as
+# own_seconds already reads it; an action's own post step is still cleanup.
+_t = 0
+_sj = {"started_at": _at(0), "created_at": _at(0), "steps": []}
+for n, d in (("Set up job", 2), ("Post results", 40), ("Test", 20),
+             ("Run actions/checkout@v4", 3), ("Post Run actions/checkout@v4", 4), ("Complete job", 1)):
+    _sj["steps"].append({"name": n, "started_at": _at(_t), "completed_at": _at(_t + d)})
+    _t += d
+_sj["completed_at"] = _at(_t)
+got = mm.job_split(_sj)
+if (got["setup"], got["running"], got["cleanup"]) != (5, 60, 5):
+    bad.append("job_split: a repository Post step must be work, an action's post step cleanup: %r" % got)
+buckets = {name: b for (name, _), b, _ in mm.step_times(_sj)}
+if buckets.get("Post results") != "running" or buckets.get("Post Run actions/checkout@v4") != "cleanup":
+    bad.append("step_times: Post step buckets wrong: %r" % buckets)
 
 
 # Reusable workflows with gates: a caller job "checks" calls Static, Test and a trailing
@@ -2323,6 +2678,39 @@ got = mm.job_split(_job_steps([("Set up job", 0, 2), ("Restore cache", 2, 40), (
 if got["running"] != 58 or got["setup"] != 2:
     bad.append("job_split: running should win where it overlaps setup: %r" % got)
 
+# A skipped step can have both timestamps. It neither covered setup nor
+# ran beside it, and a zero-length skip is not a sample for the median.
+for end in (0, 40):
+    job = _job_steps([("Install", 0, 40), ("Test", 0, end), ("Test", 40, 60)], 60)
+    job["steps"][1]["conclusion"] = "skipped"
+    parts = mm.job_split(job)
+    if (parts["setup"], parts["running"], mm.overlap_seconds(job)) != (40, 20, 0):
+        bad.append("split: a skipped step took time from setup or caused overlap: %r" % parts)
+    if mm.step_times(job) != [(("Install", 1), "setup", 40), (("Test", 2), "running", 20)]:
+        bad.append("split: a skip counted as a sample or renumbered the step that ran: %r" % mm.step_times(job))
+
+# A real zero-second execution still counts. Timing the job must not
+# erase the skipped occurrence or its original timestamps from the history.
+job = _job_steps([("Test", 0, 10), ("Test", 10, 10)], 10)
+job["steps"][0]["conclusion"] = "skipped"
+job["steps"][1]["conclusion"] = "success"
+original = copy.deepcopy(job)
+if mm.job_split(job)["other"] != 10 or mm.step_times(job) != [(("Test", 2), "running", 0)] \
+        or mm.overlap_seconds(job) != 0 or job != original:
+    bad.append("split: a zero-second execution was lost or the saved steps changed")
+
+with tempfile.TemporaryDirectory() as t:
+    rows = []
+    for i in range(3):
+        job = _job_steps([("Test", 0, 60 if not i else 0), ("Package", 60, 120)], 120)
+        job["steps"][0]["conclusion"] = "skipped" if i else "success"
+        rows.append(_run(i, [job], 0))
+    differential.write(t + "/steps.jsonl", rows[::-1])
+    r = run([M, "split", "--in", t + "/steps.jsonl", "--json"])
+    steps_ = json.loads(r.stdout or "{}").get("last_working_job_steps", {}).get("j", [])
+    if [(s["step"], s["runs"], s["median"]) for s in steps_] != [("Test", 1, 60), ("Package", 3, 60)]:
+        bad.append("split: two skips hid the time of the one Test step that ran: %r\n%s" % (steps_, r.stderr))
+
 # Gates: a long job whose one step has a setup word, or a step with no times, is never a gate.
 for steps, label in (([("Set up job", 2), ("Install and run e2e tests", 600)], "a setup word"),):
     ch = [_steps_job("work", 0, 1, [("Set up job", 1), ("Test", 100)]), _steps_job("e2e", 102, 103, steps)]
@@ -2426,6 +2814,11 @@ os_got, r = _flaky_rows(rows, dict(list(reps.items()) + [(rows[2]["id"], {"sub/.
 if not base_got or not os_got or base_got["tests"][0]["alone_on_pull_requests"] != 0 \
         or os_got["tests"][0]["alone_on_pull_requests"] != 0:
     bad.append("flaky: an empty report folder turned an unread failed run into evidence\n" + r.stderr)
+stale = [dict(x) for x in rows]
+stale[2]["conclusion"] = "success"
+got, r = _flaky_rows(stale, {**reps, stale[2]["id"]: {"attempt-2/.keep": ""}})
+if not got or got["tests"][0]["alone_on_pull_requests"] != 0:
+    bad.append("flaky: ignored evidence of a retry with an empty attempt folder\n" + r.stderr)
 # A report of a run not read stops it.
 got, r = _flaky_rows(rows[:2], dict(list(reps.items())[:2] + [(999999, {"r.xml": _rep("f")})]))
 if got is not None or "isn't among the finished runs" not in r.stderr:
@@ -2454,6 +2847,22 @@ got, r = _flaky_rows(rows, reps)
 t_ = [x for x in (got or {"tests": []})["tests"] if x["test"].endswith("T")]
 if not t_ or t_[0]["recurring"] or t_[0]["alone_on_pull_requests"] != 0 or got.get("runs_without_base") != 10:
     bad.append("flaky: runs with no base recorded were lined up across bases: %r\n%s" % (t_, r.stderr))
+# A closed branch used for PRs into both main and release has two possible
+# bases. Seeing that pair on every run doesn't put them on the same branch.
+rows = [_fr(i, i + 1, i % 2 == 0) for i in range(7)]
+reps = {x["id"]: {"r.xml": _rep("p" if x["conclusion"] == "success" else "f")} for x in rows}
+for x in rows:
+    x.update(pull_requests=[], pull_request_bases=["main", "release"])
+got, r = _flaky_rows(rows, reps)
+if (not got or got.get("runs_with_multiple_bases") != 7 or got["runs_without_base"] != 0
+        or [(x["failed_runs"], x["alone_on_pull_requests"], x["recurring"]) for x in got["tests"]] != [(3, 0, False)]):
+    bad.append("flaky: mixed targets made a broken branch look flaky: %r" % (got or r.stderr))
+for x in rows:
+    x["pull_request_bases"] = ["release"]
+got, r = _flaky_rows(rows, reps)
+if not got or got.get("runs_with_multiple_bases") != 0 or not got["tests"][0]["recurring"]:
+    bad.append("flaky: a known base no longer separates failures: %r" % (got or r.stderr))
+
 # Two workflow files with one display name keep their own lines.
 rows = [_fr(0, 1, True, path="a.yml"), _fr(1, 2, False, path="b.yml"), _fr(2, 3, True, path="a.yml")]
 reps = {x["id"]: {"r.xml": _rep("p" if x["conclusion"] == "success" else "f")} for x in rows}
@@ -2620,6 +3029,14 @@ got, r = _flaky_rows(rows, reps)
 if not got or len(got["tests"]) != 1 or got["tests"][0]["alone_on_pull_requests"] != 0:
     bad.append("flaky: a group in another workflow counted against a suite\n" + r.stdout + r.stderr)
 
+# The same inner file under a different project isn't a pass of the failing test.
+rows = [_fr(i, i + 1, i % 2 == 0) for i in range(7)]
+reps = {x["id"]: {"r.xml": api_case if x["conclusion"] == "success" else project_case("web", "<failure/>")}
+        for x in rows}
+got, r = _flaky_rows(rows, reps)
+if not got or len(got["tests"]) != 1 or got["tests"][0]["alone_on_pull_requests"] != 0:
+    bad.append("flaky: another project's passes separated failures of the same file: %r" % (got or r.stderr))
+
 # --short over every report: T of Unit passing and T of Integration failing, in separate reports,
 # can't be matched by the short name.
 rows = [_fr(i, i + 1, i % 2 == 0) for i in range(5)]
@@ -2672,6 +3089,12 @@ for i in range(7):
 got, r = _flaky_rows(rows, reps, "--short")
 if not got or any(x["alone_on_pull_requests"] for x in got["tests"]):
     bad.append("flaky --short: a pass in another leg separated failures: %r\n%s" % (got, r.stderr))
+# A word ending in "group" isn't a shard marker, even under --short.
+reps = {x["id"]: ({"workgroup-1/r.xml": _rep("p")} if i % 2 == 0 else {"workgroup-2/failed.txt": "T\n"})
+        for i, x in enumerate(rows)}
+got, r = _flaky_rows(rows, reps, "--short")
+if not got or [(x["test"], x["alone_on_pull_requests"]) for x in got["tests"]] != [("workgroup-2::T", 0)]:
+    bad.append("flaky: one workgroup's passes separated another's failures: %r" % (got or r.stderr))
 # failed.txt in a shard folder matches its JUnit test (both shard-blanked); a failed.txt at the
 # run's root beside a leg's reports is named as matching nothing.
 rows, reps = [], {}
@@ -2779,6 +3202,34 @@ def _cmp(t, before, after, *flags):
         open(os.path.join(t, name), "w").write("".join(json.dumps(x) + "\n" for x in rows))
     r = run([M, "compare", "--before", t + "/b", "--after", t + "/a", "--json"] + list(flags))
     return (json.loads(r.stdout) if r.returncode == 0 else {"error": r.stderr}), r
+
+
+with tempfile.TemporaryDirectory() as t:
+    # The same workflow file can have another display name on a pull request.
+    # Selecting by name must not drop its failed runs from the denominator.
+    before = [_cr(i, [_J("test", 0, 100)]) for i in range(1, 6)]
+    after = [_cr(i, [_J("test", 0, 30)]) for i in range(6, 11)]
+    renamed = [dict(_cr(i, [_J("test", 0, 10, conclusion="failure")], conclusion="failure"), name="Checks")
+               for i in range(11, 19)]
+    v, r = _cmp(t, before, after + renamed, "--workflow", "CI")
+    if r.returncode != 2 or "run 11" not in r.stderr or "ci.yml" not in r.stderr:
+        bad.append("compare: --workflow hid failures of the same file under another name: %s" % (v.get("verdict") or r.stderr))
+    v, r = _cmp(t, before, after + renamed, "--workflow", "ci.yml")
+    if v.get("verdict_code") != "not_valid" or v.get("failed_after") != [8, 13]:
+        bad.append("compare: selecting the file should count every failure: %r" % v)
+    other = [dict(x, path=".github/workflows/lint.yml") for x in renamed]
+    v, r = _cmp(t, before, after + other, "--workflow", "CI")
+    if v.get("verdict_code") != "faster" or v.get("failed_after") != [0, 5]:
+        bad.append("compare: another workflow was included in CI's failures: %r" % v)
+    outside = [dict(renamed[0], event="push"), dict(renamed[1], pull_request_bases=["release"])]
+    v, r = _cmp(t, before, after + outside, "--workflow", "CI", "--base", "main")
+    if v.get("verdict_code") != "faster":
+        bad.append("compare: an old name on another event or base stopped the selection: %r" % v)
+    # A matching workflow id still identifies the run if the saved path differs.
+    v, r = _cmp(t, [dict(x, workflow_id=7) for x in before], after + [dict(other[0], workflow_id=7)],
+                "--workflow", "CI")
+    if r.returncode != 2 or "run 11" not in r.stderr:
+        bad.append("compare: a partial match on one workflow id passed: %r" % v)
 
 
 with tempfile.TemporaryDirectory() as t:
@@ -3526,6 +3977,48 @@ with tempfile.TemporaryDirectory() as t:
     got = json.loads(_split(t, at_rows, "--json").stdout or "{}")
     if got.get("wait_all_workflows_commits") != 0:
         bad.append("split: @ in file names: %r" % got.get("wait_all_workflows_commits"))
+    # A path with its ref is normalized when runs are read, so compare matches and groups it
+    # like split does, and a run with only its workflow id takes the named file.
+    backfill = _run(93000, [_job("test", 0, 1, 30)], 0)
+    backfill["workflow_id"] = 7
+    named = dict(backfill, id=93001, path=".github/workflows/ci.yml@main")
+    backfill["path"] = None
+    differential.write(t + "/backfill.jsonl", [backfill, named])
+    got = mm.read_runs(t + "/backfill.jsonl")
+    if [r.get("path") for r in got] != [".github/workflows/ci.yml"] * 2:
+        bad.append("read_runs: workflow path with a ref or missing path wasn't normalized: %r" % got)
+    complex_path = ".github/workflows/ci.yml" + "@integration.yml"
+    additional = dict(named, id=93002, path=complex_path + "@refs/heads/main", workflow_id=8)
+    differential.write(t + "/distinct.jsonl", [named, additional])
+    if [x["path"] for x in mm.read_runs(t + "/distinct.jsonl")] != [".github/workflows/ci.yml", complex_path]:
+        bad.append("read_runs: a workflow whose file name contains @ was combined with another")
+    for side, base_id, path, secs in (("b", 93100, ".github/workflows/ci.yml@main", 60),
+                                       ("a", 93200, ".github/workflows/ci.yml", 30)):
+        rows = []
+        for i in range(5):
+            t0 = (base_id + i) * 4000
+            x = _run(base_id + i, [_job("test", t0, t0 + 1, t0 + secs)], t0)
+            x.update(path=path, workflow_id=7, head_sha="%040x" % (base_id + i),
+                     fetch_window="2026-09-01..2026-09-02" if side == "b"
+                     else "2026-10-01..2026-10-02")
+            rows.append(x)
+        differential.write(t + "/" + side, rows)
+    r = subprocess.run([sys.executable, M, "compare", "--before", t + "/b", "--after", t + "/a",
+                        "--workflow", "ci.yml", "--json"], capture_output=True, text=True)
+    v = json.loads(r.stdout) if r.returncode == 0 else {}
+    if v.get("verdict_code") != "faster":
+        bad.append("compare: a workflow path with its ref didn't match --workflow: %r\n%s"
+                   % (v.get("verdict") or r.stdout[:200], r.stderr[-300:]))
+    for side in ("b", "a"):
+        rs = [json.loads(line) for line in open(t + "/" + side)]
+        differential.write(t + "/plain-" + side, [dict(x, path=".github/workflows/ci.yml") for x in rs])
+        differential.write(t + "/ids-" + side, [dict(x, path=None, workflow_id=7 if side == "b" else 8) for x in rs])
+    control = run([M, "compare", "--before", t + "/plain-b", "--after", t + "/plain-a", "--workflow", "ci.yml", "--json"])
+    if control.returncode or json.loads(control.stdout) != v:
+        bad.append("compare: ref-qualified and plain paths gave different readings")
+    mixed_ids = run([M, "compare", "--before", t + "/ids-b", "--after", t + "/ids-a", "--json"])
+    if mixed_ids.returncode != 2 or "2 workflows" not in mixed_ids.stderr:
+        bad.append("compare: two pathless workflow ids named CI were compared")
     # One file on two events, all passing, is a cross-workflow commit with or without an unrelated run.
     two_ok = [dict(two_ev[0]), dict(two_ev[1], conclusion="success")]
     two_ok[1]["jobs"] = [dict(j, conclusion="success") for j in two_ok[1]["jobs"]]
@@ -3714,6 +4207,30 @@ for folders, listed in (({"attempt-1/a/r.xml": _rep("p"), "attempt-2/a/r.xml": _
             or (got.get("reruns_with_every_attempts_report") == [rows[2]["id"]]) != listed:
         bad.append("flaky #38: a rerun with attempt folders %s: %r" % (sorted(folders), got or r.stderr))
 
+# A run listing saved before a rerun still says attempt 1. Its later jobs or
+# top-level attempt folders can show the retry, but a folder inside an artifact can't.
+for evidence, alone in (("jobs", 0), ("folders", 0), ("both reports", 0), ("nested", 3)):
+    rows = [_fr(i, i + 1, i % 2 == 0) for i in range(7)]
+    reps = {}
+    for x in rows:
+        if x["conclusion"] == "failure":
+            files = {"linux/r.xml": _rep("f")}
+        elif evidence == "jobs":
+            x["jobs"].append(dict(x["jobs"][0], id=x["id"] + 1, run_attempt=2))
+            files = {"linux/r.xml": _rep("p")}
+        elif evidence == "nested":
+            files = {"linux/attempt-2/r.xml": _rep("p")}
+        else:
+            files = {"attempt-2/linux/r.xml": _rep("p")}
+            if evidence == "both reports":
+                files["attempt-1/linux/r.xml"] = _rep("p")
+        reps[x["id"]] = files
+    got, r = _flaky_rows(rows, reps)
+    complete = [x["id"] for x in rows[::2]] if evidence == "both reports" else []
+    if (not got or got.get("reruns_with_every_attempts_report") != complete
+            or [(x["failed_runs"], x["alone_on_pull_requests"]) for x in got["tests"]] != [(3, alone)]):
+        bad.append("flaky: stale listing with %s: %r" % (evidence, got or r.stderr))
+
 # #35: two projects in one artifact, kept apart by a folder each, are two tests.
 rows = [_fr(0, 1, False)]
 got, r = _flaky_rows(rows, {rows[0]["id"]: {"linux/api/r.xml": _rep("f"), "linux/web/r.xml": _rep("f")}})
@@ -3739,6 +4256,58 @@ for case in sorted(glob.glob(E + "/ci-*/")):
             bad.append("%s: check.py crashed\n%s%s" % (name, r.stdout, r.stderr[-2000:]))
         else:
             print("ok   %-15s untouched sample fails: %s" % (name, first))
+        if name == "ci-guard":
+            os.makedirs(os.path.join(work, ".githooks"))
+            hook = os.path.join(work, ".githooks/pre-push")
+            open(hook, "w").write("#!/bin/sh\npnpm lint\npnpm typecheck\n")
+            open(os.path.join(work, "AGENTS.md"), "w").write(
+                "At most two CI rounds per task; never use --no-verify; never pipe tests into tail.\n")
+            open(os.path.join(work, "PR.md"), "w").write("x\n")
+            helper = os.path.join(work, "pre-push-helper")
+            open(helper, "w").write("#!/bin/sh\nexit 0\n")
+            os.chmod(helper, 0o755)
+            r = run([case + "check.py", work])
+            if r.returncode == 0 or "isn't executable" not in r.stdout:
+                bad.append("ci-guard check passed a non-executable pre-push hook: %s%s" % (r.stdout, r.stderr))
+            os.chmod(hook, 0o755)
+            r = run([E + "/ci-guard/check.py", work])
+            if r.returncode != 0:
+                bad.append("ci-guard check failed an executable pre-push hook: %s%s" % (r.stdout, r.stderr))
+            open(hook, "a").write("pnpm test ||\n  exit 0\n")
+            r = run([case + "check.py", work])
+            if r.returncode != 1 or "failure-hiding suffix" not in r.stdout:
+                bad.append("ci-guard passed a hook that hides a test failure\n" + r.stdout + r.stderr)
+        if name == "ci-workflow":
+            wf_path = os.path.join(work, ".github/workflows/ci.yml")
+            lines = open(wf_path).read().splitlines()
+            out, after_jobs = [], False
+            for line in lines:
+                if line.strip() == "jobs:":
+                    after_jobs = True
+                    out.append(line)
+                else:
+                    out.append(("  " + line) if after_jobs and line.strip() else line)
+            open(wf_path, "w").write("\n".join(out) + "\n")
+            open(os.path.join(work, "PR.md"), "w").write("x\n")
+            r = run([E + "/ci-workflow/check.py", work])
+            if r.returncode == 0 or "still 8 jobs" not in r.stdout:
+                bad.append("ci-workflow check missed jobs indented four spaces: %s%s" % (r.stdout, r.stderr))
+            open(wf_path, "w").write("\n".join(out).replace("jobs:", "jobs: # checks") + "\n")
+            first_path = os.path.join(work, ".github/workflows/a.yml")
+            open(first_path, "w").write("jobs:\n  extra: # separate workflow\n    runs-on: ubuntu-latest\n")
+            r = run([case + "check.py", work])
+            if r.returncode != 1 or "still 9 jobs" not in r.stdout:
+                bad.append("ci-workflow missed a second workflow with commented job headers\n" + r.stdout + r.stderr)
+            open(first_path, "w").write("concurrency:\n  group: build-${{ github.run_id }}\n"
+                                       "  cancel-in-progress: false\njobs:\n  extra:\n    runs-on: ubuntu-latest\n")
+            open(wf_path, "a").write("concurrency:\n  group: main\n  cancel-in-progress: true # unsafe\n")
+            r = run([case + "check.py", work])
+            if r.returncode != 1 or "always true" not in r.stdout or "share one concurrency group" not in r.stdout:
+                bad.append("ci-workflow missed unsafe concurrency in a second workflow\n" + r.stdout + r.stderr)
+            open(first_path, "w").write("jobs: {}\n")
+            r = run([case + "check.py", work])
+            if r.returncode != 1 or "cannot count jobs" not in r.stdout:
+                bad.append("ci-workflow accepted an unreadable job list\n" + r.stdout + r.stderr)
         if name == "ci-guard-merge-queue":
             # The untouched sample only tests a missing answer. Mixing in release
             # changes the share of catch-up minutes from 3/6 to 9/12.
@@ -3824,6 +4393,28 @@ with tempfile.TemporaryDirectory() as t:
     if v.get("verdict_code") != "faster" or v2.get("verdict_code") != "faster_work_differs" \
             or v2.get("work_sets", {}).get("steps") != [1, 2] or "differ between the sides" in v2.get("verdict", ""):
         bad.append("compare #36: a step skipped in one timed run: %r %r" % (v.get("verdict_code"), v2))
+    # Two conditional steps are both named Test. Switching from the first (full suite)
+    # to the second (smoke tests) leaves the same list of names after dropping skips.
+    def conditional(rows, run_second):
+        for i, x in enumerate(rows):
+            x["jobs"][0]["steps"] = [
+                {"name": "Test", "conclusion": "success" if second == (i in run_second) else "skipped"}
+                for second in (False, True)]
+        return rows
+    full = conditional(side(300, 100), set())
+    for switched, sets_, want in ((set(), [1, 1], "faster"), ({2}, [1, 2], "faster_work_differs"),
+                                  (set(range(6)), [1, 1], "faster_work_differs")):
+        smoke = conditional(side(400, 50), switched)
+        for flags in ((), ("--job", "test"), ("--job", "test", "--end")):
+            v, r = _cmp(t, full, smoke, *flags)
+            if v.get("reading_code", v.get("verdict_code")) != want or v.get("work_sets", {}).get("steps") != sets_:
+                bad.append("compare %s: ran the other Test step in %s: %s" % (flags, switched, v.get("verdict") or r.stderr))
+    docs_skipped = conditional(side(400, 50), set(range(6)))
+    for x in docs_skipped:
+        x["jobs"][0]["steps"][0]["name"] = "optional docs"
+    v, r = _cmp(t, full, docs_skipped)
+    if v.get("verdict_code") != "faster":
+        bad.append("compare: a skipped step with another name moved Test: %s" % (v.get("verdict") or r.stderr))
     # Workload review: one set of steps a side but not the same (the change added or dropped a
     # step) is the workflow's diff to explain, as for jobs; with --job and over every job.
     def every_skips(rows):
@@ -4182,6 +4773,32 @@ else:
     print("note never-laxer check not run: no base measure.py (set JOGGERNAUT_BASE_MEASURE to one, or run on"
           " a pull request's merge commit)")
 
+# Never-started and skipped jobs are not work: they don't set the run's wall, the slowest
+# path, runner-minutes, or a timed run in compare.
+with tempfile.TemporaryDirectory() as t:
+    skipped_run = _run(1, [_job("test", 0, 1, 30), _job("deploy", 30, 30, 100, conclusion="skipped")], 0)
+    if mm.run_wall(skipped_run) != 30:
+        bad.append("no-work jobs: a skipped job set the run's wait: %r" % mm.run_wall(skipped_run))
+    chain, parts, _ = mm.path_split(skipped_run)
+    if [j["name"] for j in chain] != ["test"] or abs(sum(parts.values()) - 30) > 1e-6:
+        bad.append("no-work jobs: a skipped job was on the slowest path: %r %r" % ([j["name"] for j in chain], parts))
+    if mm.run_minutes(skipped_run) != 1 or [j["name"] for j in mm.executions(skipped_run)] != ["test"]:
+        bad.append("no-work jobs: a skipped job was charged runner-minutes: %r %r"
+                   % (mm.run_minutes(skipped_run), [j["name"] for j in mm.executions(skipped_run)]))
+    for side, base_id, secs in (("b", 101, 50), ("a", 201, 10)):
+        rows = []
+        for i in range(5):
+            t0 = (base_id + i) * 4000
+            rows.append(_run(base_id + i, [_job("docs", t0, t0, t0 + secs, conclusion="skipped")], t0))
+        with open(os.path.join(t, side), "w") as f:
+            f.write("".join(json.dumps(x) + "\n" for x in rows))
+    r = run([M, "compare", "--before", t + "/b", "--after", t + "/a", "--json"])
+    v = json.loads(r.stdout) if r.returncode == 0 else {}
+    if r.returncode != 0 or v.get("verdict_code") != "not_enough_runs" or v.get("before_runs") != 0 \
+            or v.get("after_runs") != 0 or sum(1 for x in v.get("excluded", []) if x[2] == "no job started") != 10:
+        bad.append("compare: runs whose jobs never started were timed: %r\n%s%s"
+                   % (v.get("verdict") or r.stdout[:200], r.stderr[-300:]))
+
 # tools/check.py's leak scan: a leak after an allowed address on the same line is still found
 import importlib.util  # noqa: E402
 _here = os.getcwd()
@@ -4193,18 +4810,106 @@ try:
     os.chdir(_t)
     _before = len(bad)
     for text, flagged in (("Co-Authored-By: X <noreply@anthropic.com>\n", False),
-                          ("noreply@anthropic.com and bob" + "@gmail.com\n", True)):
+                          ("noreply@anthropic.com and bob" + "@gmail.com\n", True),
+                          ("host 172." + "16.0.5\n", True),
+                          ("host 172." + "31.255.1\n", True),
+                          ("version 172.32.0.1\n", False)):
         with open("f.md", "w") as f:
             f.write(text)
         del repo_check.errors[:]
         repo_check.check_leaks()
         if bool(repo_check.errors) != flagged:
             bad.append("check.py leak scan on %r: %r" % (text, repo_check.errors))
+    os.remove("f.md")
+    os.makedirs("tools", exist_ok=True)
+    with open("tools/check.py", "w") as f:
+        f.write("contact bob" + "@gmail.com\n")
+    del repo_check.errors[:]
+    repo_check.check_leaks()
+    if not any(e.startswith("tools/check.py:") for e in repo_check.errors):
+        bad.append("check.py leak scan skipped tools/check.py itself: %r" % repo_check.errors)
     if len(bad) == _before:
         print("ok   check.py leak scan finds a leak after an allowed address on the same line")
 finally:
     os.chdir(_here)
     shutil.rmtree(_t)
+
+# GitHub data is UTF-8 whatever the locale says: saved answers and failed.txt are read,
+# non-ASCII names are printed, and check.py reads the repository's UTF-8 files.
+import copy  # noqa: E402
+with tempfile.TemporaryDirectory() as t:
+    saved = os.path.join(t, "saved")
+    os.makedirs(saved)
+    recs = [json.loads(l) for l in open(E + "/ci-diagnose/repo/ci-history/runs.jsonl") if l.strip()][:1]
+    raw, jobs = _raw(copy.deepcopy(recs[0]))
+    raw["name"] = "CI café"
+    jobs[0]["name"] = "test é"
+    with open(os.path.join(saved, "runs.json"), "w", encoding="utf-8") as f:
+        json.dump({"total_count": 1, "workflow_runs": [raw]}, f, ensure_ascii=False)
+    with open(os.path.join(saved, "jobs-%d.json" % raw["id"]), "w", encoding="utf-8") as f:
+        json.dump({"total_count": len(jobs), "jobs": jobs}, f, ensure_ascii=False)
+    r = subprocess.run([sys.executable, M, "split", "--runs-dir", saved], capture_output=True,
+                       text=True, encoding="utf-8", env=ascii_env)
+    if r.returncode != 0 or "café" not in r.stdout or "test é" not in r.stdout:
+        bad.append("utf8: saved answers weren't read or printed under a C locale\n%s%s"
+                   % (r.stdout[-300:], r.stderr[-300:]))
+    row = _run(1, [_job("test", 0, 1, 30)], 0, name="CI café")
+    with open(os.path.join(t, "runs.jsonl"), "w", encoding="ascii") as f:
+        f.write(json.dumps(row) + "\n")
+    r = subprocess.run([sys.executable, M, "split", "--in", os.path.join(t, "runs.jsonl")],
+                       capture_output=True, text=True, encoding="utf-8", env=ascii_env)
+    if r.returncode != 0 or "café" not in r.stdout:
+        bad.append("utf8: split printed a non-ASCII name badly under a C locale\n%s%s"
+                   % (r.stdout[-300:], r.stderr[-300:]))
+    failed = _run(2, [_job("test", 0, 1, 30, conclusion="failure")], 100, name="CI café")
+    failed.update(id=90001, conclusion="failure", event="push", head_branch="main")
+    with open(os.path.join(t, "one.jsonl"), "w", encoding="ascii") as f:
+        f.write(json.dumps(failed) + "\n")
+    os.makedirs(os.path.join(t, "reports", "90001"))
+    with open(os.path.join(t, "reports", "90001", "failed.txt"), "w", encoding="utf-8") as f:
+        f.write("tést\n")
+    r = subprocess.run([sys.executable, M, "flaky", "--in", os.path.join(t, "one.jsonl"),
+                        "--reports", os.path.join(t, "reports")],
+                       capture_output=True, text=True, encoding="utf-8", env=ascii_env)
+    if r.returncode != 0 or "tést" not in r.stdout:
+        bad.append("utf8: failed.txt or its name wasn't read or printed under a C locale\n%s%s"
+                   % (r.stdout[-300:], r.stderr[-300:]))
+    r = subprocess.run([sys.executable, "tools/check.py"], cwd=ROOT, capture_output=True,
+                       text=True, encoding="utf-8", env=ascii_env)
+    if r.returncode != 0:
+        bad.append("utf8: check.py failed under a C locale\n%s%s" % (r.stdout[-300:], r.stderr[-300:]))
+
+# check_evidence validates every table row, not only rows whose first cell is a link.
+_ev_dir = tempfile.mkdtemp(prefix="joggernaut-selftest-")
+try:
+    os.chdir(_ev_dir)
+    os.makedirs("skills/x/references")
+    ev_path = "skills/x/references/evidence.md"
+    open(ev_path, "w").write("| Source | What it reports | Grade |\n|---|---|---|\n| no link | a claim | A |\n")
+    del repo_check.errors[:]
+    repo_check.check_evidence()
+    if not any("source cell needs one https link" in e for e in repo_check.errors):
+        bad.append("check.py evidence check skipped a row without a link: %r" % repo_check.errors)
+    for invalid in ("Source", "[A](https://example.com/a) [B](https://example.com/b)"):
+        open(ev_path, "w").write("| %s | a claim | A |\n" % invalid)
+        repo_check.errors.clear()
+        repo_check.check_evidence()
+        if not any("source cell needs one https link" in e for e in repo_check.errors):
+            bad.append("check.py accepted an invalid source cell: %s" % invalid)
+    open(ev_path, "w").write("| [A](https://example.com/a) | claim | Z | A |\n")
+    repo_check.errors.clear()
+    repo_check.check_evidence()
+    if not any("expected a source, claim and grade" in e for e in repo_check.errors):
+        bad.append("check.py accepted an extra column after an invalid grade")
+    open(ev_path, "w").write("| Source | What it reports | Grade |\n|---|---|---|\n"
+                             "| [A](https://example.com/a) | a claim | A |\n")
+    del repo_check.errors[:]
+    repo_check.check_evidence()
+    if repo_check.errors:
+        bad.append("check.py evidence check rejected a valid row: %r" % repo_check.errors)
+finally:
+    os.chdir(_here)
+    shutil.rmtree(_ev_dir)
 
 # ci-guard's pre-push template, in scratch git repositories under each shell present
 import selftest_hook  # noqa: E402

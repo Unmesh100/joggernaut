@@ -107,6 +107,9 @@ in `references/measuring.md`.
    only the application's own logging, leaving the test runner's output as
    it was, and turn off the reporter's sending of events in tests with its
    own setting, leaving any code it wraps to run as before.
+   A level raised only to production's (`:info` in Rails) still runs
+   block-form log calls at that level and above (`logger.info { … }`);
+   Ruby's Logger skips a block only when the level keeps its entry out.
 4. **Check cores before shards.** Compare the test runner's worker count with
    the runner's cores (`nproc` in a CI step, or the runner's documented
    size: GitHub's standard Linux runner has 4 on public repositories and 2 on
@@ -128,8 +131,15 @@ in `references/measuring.md`.
    **With a matrix of test shards, check two things before adding shards.**
    - **Whether one shard is usually last.** `measure.py split --json` lists
      each matrix leg as its own job in `jobs` where the names differ.
-     The table gives medians. For each run in the fetched history,
-     compare the legs' finish times, then their steps.
+     It gives each leg's median `total` (start to finish) and `running`
+     (time in steps not named as setup or cleanup): read them side by
+     side. If a leg's `total` is higher but its `running` is similar,
+     check setup, cleanup and time outside steps before moving tests.
+     Verify the step names too. A test step with `cache` in its name
+     can look like setup. Compare legs within one matrix configuration.
+     Different operating systems or Python versions can explain a gap. For
+     each run in the fetched history, compare those legs' finish times,
+     then their steps.
      Is one late getting a runner? Does only one run migration checks,
      build assets or merge reports? Boardy's first shard also ran tests
      for other apps. Redistributing files won't move that work. Allow
@@ -207,10 +217,11 @@ As their authors reported them; we didn't reproduce them.
   all 63 tests kept.
 - Linear: turning off Vitest isolation took the slowest shard from about
   300–379 s to about 195 s. Boardy: each shard went from 100 s to 35 s.
-- StoatFlow's Gradle integration tests, on the same 8-vCPU runner: six
-  forks 23m53s, with forks idle because Gradle deals test
-  classes to forks round-robin; twelve forks 16m40s–18m16s; groups by
-  functional area, the three largest split by measured duration, 10m43s.
+- StoatFlow's Gradle integration tests, within one job on the same
+  8-vCPU runner: six forks 23m53s, with forks idle because Gradle deals
+  test classes to forks round-robin; twelve forks 16m40s–18m16s; groups
+  by functional area, the three largest split by measured duration,
+  10m43s.
 - Home Assistant moved test discovery out of its 10 pytest jobs into one
   job that splits the tests: "Not doing full-discovery in each test runner
   saves us 3 hours on each full run!" That is runner time, not wait.
