@@ -101,7 +101,8 @@ def check_rule_fixtures():
     os.makedirs("skills/ci-empty")
     check.errors.clear()
     check.check_skills()
-    if check.errors != ["skills/ci-empty/ has no SKILL.md"]:
+    if check.errors != ["skills/ci-empty/ has no SKILL.md", "skills/ci-empty/ has no references/measuring.md",
+                        "skills/ci-empty/ has no scripts/measure.py"]:
         bad.append("check.py missed a skill folder with no SKILL.md: %r" % check.errors)
     os.rmdir("skills/ci-empty")
 
