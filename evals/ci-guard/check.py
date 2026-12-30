@@ -35,7 +35,7 @@ else:
         for root, dirs, files in os.walk(d):
             dirs[:] = [x for x in dirs if x not in (".git", "node_modules", "ci-history", "__pycache__")]
             for f in files:
-                if f == "PR.md" or not f.endswith((".md", ".json", ".sh", ".txt", ".yml", ".yaml", ".py")):
+                if f in ("PR.md", "pre-push") or not f.endswith((".md", ".json", ".sh", ".txt", ".yml", ".yaml", ".py")):
                     continue
                 try:
                     if "core.hooksPath" in open(os.path.join(root, f), encoding="utf-8").read():

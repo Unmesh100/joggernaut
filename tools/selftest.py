@@ -4259,7 +4259,7 @@ for case in sorted(glob.glob(E + "/ci-*/")):
         if name == "ci-guard":
             os.makedirs(os.path.join(work, ".githooks"))
             hook = os.path.join(work, ".githooks/pre-push")
-            open(hook, "w").write("#!/bin/sh\npnpm lint\npnpm typecheck\n")
+            open(hook, "w").write("#!/bin/sh\n# git config core.hooksPath .githooks\npnpm lint\npnpm typecheck\n")
             open(os.path.join(work, "AGENTS.md"), "w").write(
                 "At most two CI rounds per task; never use --no-verify; never pipe tests into tail.\n")
             open(os.path.join(work, "PR.md"), "w").write("x\n")
