@@ -4,7 +4,7 @@ description: Restructures GitHub Actions job graphs to cut repeated setup and wa
 license: MIT
 compatibility: Needs Python 3.9+ and the GitHub CLI (gh), authenticated. Reads GitHub Actions runs.
 metadata:
-  version: "0.1.0"
+  version: "0.4.0"
   homepage: https://github.com/usejog/joggernaut
 ---
 
@@ -170,7 +170,7 @@ in `references/measuring.md`.
      minutes on failed runs; a required check that relied on B being skipped
      must still fail: check it on a run where A fails.
    - **Run independent steps side by side** in the job that finishes last,
-     when two or more long steps that aren't setup, next to each other with
+     when two or more long steps, next to each other with
      no step between them (a step between, such as one that writes
      `$GITHUB_ENV` or starts a service, can change what the later one tests),
      neither read what the
@@ -190,6 +190,16 @@ in `references/measuring.md`.
      self-hosted or third-party runner, check with one run that it supports
      the syntax. Compare the tests that ran, by name, and show on the pull
      request that a failing step in the group still fails the job.
+
+     **Check setup too.** An install may overlap database preparation
+     if even its install hooks are independent of the database. Check
+     writes to shared caches, `PATH`, environment and services first.
+     For a finite task that starts earlier and finishes later than a
+     group would allow, use an `id` and `background: true` where supported.
+     Put `wait: STEP_ID` before the first consumer, check that depends on
+     success, or external side effect. Outputs and failures can arrive at
+     the wait. A started service still needs a readiness check. Prove
+     that a failed setup blocks its consumers and fails the required job.
 
      When the runner has no room for them side by side, moving the steps to
      a new job is for a person: it adds a runner and minutes, and it changes
@@ -226,6 +236,19 @@ in `references/measuring.md`.
      the merge. Make the gate that stays cheap: no checkout, no toolchain.
      Moving it to another runner type is for a person, as is changing which
      checks are required.
+
+     In `A → B → gate`, the gate's `needs` shows only B, even via
+     `toJSON(needs)`. Make A a direct dependency or keep an intervening
+     gate that enforces A. Test a failure and a skip of A. Neither
+     should let the merge through.
+
+     **Prove matrix coverage.** A shared output name can be overwritten,
+     and a reusable workflow called in a matrix can return a single
+     successful leg's value. Derive expected combinations independently
+     from the workflow and its inputs, including `include` and `exclude`.
+     Match each one to exactly one effective result. On a partial rerun,
+     trace reused legs back to their original attempt. If a required result
+     is missing, ambiguous or duplicated, keep the old gate.
    - **Trace browser setup per job.** JupyterLab found that installing the
      package compiled assets a later step built again. Follow install
      hooks through to the server the tests start. If both builds use the
@@ -318,6 +341,9 @@ This is reasoning from how CI works, not a measurement.
 
 As their authors reported them; we didn't reproduce them.
 
+- Composio reports that overlapping independent installs with database
+  setup took a typical PR run from about seven minutes to four and a
+  half. The team changed the implementation later. It gave no run count.
 - Linear folded seven small checks into two jobs that run the tasks
   concurrently, paying setup twice instead of seven times: about 87,000
   runner-minutes a month saved.

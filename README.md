@@ -60,12 +60,11 @@ In Claude Code:
 Other agents: [Install](#install).
 
 Ask your agent to **diagnose my CI**. It reads your recent GitHub Actions
-runs (by default 150 a workflow; fetching them costs about 155 API requests
-per workflow: one for each run's jobs, more for a run with over 100 jobs,
-plus the run list; the usual limit for a signed-in user is 5,000 an hour,
-and `gh api rate_limit` shows yours), splits the wait into waiting for a
-machine, setup and running, and ranks the causes by the wait each one costs
-on your own runs. It changes no tracked file until you say yes. An example
+runs (by default 150 a workflow). Budget for the run list, at least one
+request per run for jobs and additional pages or lookups for closed pull
+requests. Check your allowance with `gh api rate_limit`. The agent breaks
+the wait down into queue time, setup and execution. It ranks the causes by
+the wait each one costs on your own runs. It changes no tracked file until you say yes. An example
 of what it prints, for a made-up repository with made-up numbers:
 
 ```text
@@ -123,6 +122,10 @@ In Claude Code:
 /reload-plugins
 /jog:ci-diagnose
 ```
+
+The [main prompt](skills/ci-diagnose/SKILL.md) is the full read-only
+diagnosis. It checks which jobs actually held up each merge, keeps
+runner cost separate and shows where the evidence runs out.
 
 In any other agent, paste this:
 

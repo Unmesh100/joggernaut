@@ -10,7 +10,7 @@
       "name": "jog",
       "source": "./",
       "description": "Start with /jog:ci-diagnose: a read-only report of where your GitHub Actions time goes, ranked by what your own runs show. Five skills apply fixes, each with its basis cited; ci-measure measures each fix on your CI.",
-      "version": "0.1.0",
+      "version": "0.4.0",
       "license": "MIT",
       "homepage": "https://github.com/usejog/joggernaut"
     }

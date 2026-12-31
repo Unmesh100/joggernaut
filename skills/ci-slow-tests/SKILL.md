@@ -4,7 +4,7 @@ description: Use when the test step is most of the CI wait, someone asks "which 
 license: MIT
 compatibility: Needs Python 3.9+ and the GitHub CLI (gh), authenticated, to measure GitHub Actions runs; per-test times from JUnit XML or the test runner's own report.
 metadata:
-  version: "0.1.0"
+  version: "0.4.0"
   homepage: https://github.com/usejog/joggernaut
 ---
 
@@ -64,7 +64,10 @@ in `references/measuring.md`.
    report, run the suite locally once with per-test timing only to rank
    tests, never to claim a result: a local machine's ranking can differ from
    CI's (cores, disk, services), so check the slowest test's time on CI once
-   a run reports it. For PR wait, rank by how much sooner the last
+   a run reports it. Confirm the task executed on this run. Restored
+   reports can repeat an earlier shard's timings. Check for cache
+   restores when suite timestamps and case times repeat across runs.
+   For PR wait, rank by how much sooner the last
    required check can finish on each run. If two required shards finish
    at 8m and 7m 50s, cutting a minute from the first alone saves at most
    10s with the same schedule. For runner-minutes, compare the change
@@ -76,6 +79,12 @@ in `references/measuring.md`.
    only 5 s. With parallel workers those 200 s are worker time.
    Time the shard to see what a change saves. Check whether the report
    already includes setup and teardown before counting either.
+
+   If the first test looks slow, change the order for diagnosis. When
+   the cost follows the first user of a fixture, time that fixture and
+   count how many workers pay it. In pytest-xdist a session fixture can
+   run on every worker that requests it. Try grouping by file or scope
+   at the same worker count. Check the last finish for new imbalance.
 
    Check for each of these costs.
 
@@ -118,16 +127,21 @@ in `references/measuring.md`.
    again, while another worker pays none of that, only its own per-worker
    fixtures and imports (measure them). Spare cores
    don't mean spare memory, disk or database, so keep a worker count only
-   if the suite's time and failures on CI say so. Per-file module reloading
-   (Vitest isolates each file by default) can be large: turning it off cut
+   if the suite's time and failures on CI say so. In Canonical's
+   four-core Playwright trial, four workers beat eight on both time
+   and reliability. Compare worker settings on the same suite, with
+   the same runner and retry policy. Count initial failures too.
+
+   Vitest isolates each file by default. Repeated module imports can
+   dominate. Turning isolation off cut
    Linear's slowest shard from about 300–379 s to about 195 s, and each of
-   Boardy's shards from 100 s to 35 s. Measure it here first from the
-   runner's per-file import and setup times. Turn it off only file by file,
-   as an opt-in,
-   with teardown code that resets shared state after the file; keep files
-   that can't be made safe isolated; run each changed file alone and the
-   suite in shuffled order to check; and write the rule into the
+   Boardy's shards from 100 s to 35 s. Ramp's Glass team saw 650
+   failures and little time saved when workers shared state. Measure
+   import and setup time per file first. Turn off isolation only for
+   files that opt in and reset shared state in teardown. Run each one
+   alone and the suite in shuffled order. Write the rule into the
    repository's rules file so new tests follow it.
+
    **With a matrix of test shards, check two things before adding shards.**
    - **Whether one shard is usually last.** `measure.py split --json` lists
      each matrix leg as its own job in `jobs` where the names differ.
@@ -157,6 +171,13 @@ in `references/measuring.md`.
      shard: its README says its
      default algorithm "is **incompatible** with test-order-randomization
      plugins". Check the slowest shard's time after.
+
+     Pin one discovery list, timing snapshot, seed and tie-break order
+     for every shard of the same configuration. A simple plan puts the
+     longest file on the lightest shard next. Give untimed files a
+     typical weight and include them. Compare predictions with file
+     wall time. Reports can miss file startup. One indivisible file
+     sets a lower bound on the last finish.
    - **Discovery in every shard.** Where each shard collects the whole
      suite and then runs only its part (Home Assistant's pytest jobs each
      discovered every test), every shard pays the collection time. Measure
@@ -166,8 +187,15 @@ in `references/measuring.md`.
      matrix configuration whose tests differ (a platform, a Python
      version), and saves less where each shard still imports what it runs.
 
-   Every test must still run across the shards: `measure.py tests` catches
-   a lost test, not one run twice, so check the split for duplicates.
+   Compare the combined file lists against unsplit discovery, including
+   counts per file and project. Then compare the executed cases by
+   name and count. Equal totals can hide a missing case and a duplicate.
+
+   If the gate merges coverage, compare the covered and uncovered
+   branches with one unsplit run of the same revision. Include a known
+   unhit inner branch. Nanobot found a merger that assigned 949 hits
+   to one such branch. If the maps disagree, keep coverage unsplit
+   even when every threshold still passes.
 5. **Offer a per-test time check** that fails the build when a test runs
    far over its usual time, so one test can't quietly slow down; set it
    from that test's spread on CI, check it against past runs, and report
@@ -215,6 +243,9 @@ As their authors reported them; we didn't reproduce them.
 
 - OpenAI: adding a missing mock took a 63-test suite from 592.6 s to 29.8 s, with
   all 63 tests kept.
+- DOSS rebalanced one unchanged Jest suite using file durations. Its
+  four shards went from one at ten minutes and three at five to six
+  minutes to about seven minutes each. The team gave no run count.
 - Linear: turning off Vitest isolation took the slowest shard from about
   300–379 s to about 195 s. Boardy: each shard went from 100 s to 35 s.
 - StoatFlow's Gradle integration tests, within one job on the same

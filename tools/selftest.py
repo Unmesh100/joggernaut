@@ -1169,6 +1169,39 @@ for before, after, code in (
         bad.append("tests: report-level error messages compared incorrectly\n" + r.stdout + r.stderr)
     if "collection failed" in r.stdout + r.stderr:
         bad.append("tests: a report-level error message was printed")
+# Mixed node:test output lists top-level tests alongside describe() suites.
+top = '<testcase name="top"/>'
+for changed, code in ((top, 0), ("", 1), ('<testcase name="top"><failure/></testcase>', 1),
+                      ('<testcase name="top" status="NOT_RUN"/>', 1),
+                      ('<testcase name="top" result="NotExecuted"/>', 1),
+                      ('<unknown>' + top + '</unknown>', 2)):
+    r = two_reports(report % top, report % changed)
+    if r.returncode != code:
+        bad.append("tests: mixed report lost a top-level outcome %r: %s" % (changed, r.stdout + r.stderr))
+for total in ("2", "²"):
+    r = two_reports(report % "", (report % "").replace("<testsuites>", '<testsuites tests="%s">' % total))
+    if r.returncode != 2 or "unverified" not in r.stderr:
+        bad.append("tests: accepted a truncated or malformed report: " + r.stdout + r.stderr)
+# pytest's subtests can count toward the total without appearing separately.
+subtests = '<testsuites name="pytest tests"><testsuite name="pytest" tests="%d"><testcase name="test_cases"/></testsuite></testsuites>'
+r = two_reports(subtests % 4, subtests % 4)
+if r.returncode or "Only named cases" not in r.stdout:
+    bad.append("tests: matching subtest totals should compare with a note: " + r.stdout + r.stderr)
+for b_total, a_total in ((4, 3), (3, 4)):
+    r = two_reports(subtests % b_total, subtests % a_total)
+    if r.returncode != 2 or "unverified" not in r.stderr:
+        bad.append("tests: a change in unlisted subtest totals went unnoticed")
+teardown = ('<testsuite name="pytest" tests="3" errors="1"><testcase name="ok"/>'
+            '<testcase name="test_teardown"><error message="failed on teardown"/></testcase></testsuite>')
+clean = '<testsuite name="pytest" tests="2"><testcase name="ok"/><testcase name="test_teardown"/></testsuite>'
+for b_xml, a_xml, code in ((clean, teardown, 1), (teardown, clean, 0), (teardown, teardown, 0)):
+    r = two_reports(b_xml, a_xml)
+    if r.returncode != code:
+        bad.append("tests: incorrect result comparing teardown outcomes: " + r.stdout + r.stderr)
+package = '<testsuite package="%s" name="s"><testcase name="x"/></testsuite>'
+r = two_reports(report % (package % "api" + package % "web"), report % (package % "web" + package % "web"))
+if r.returncode != 1 or "api" not in r.stdout:
+    bad.append("tests: another package hid a missing test: " + r.stdout + r.stderr)
 # An anonymous <testsuites> wrapper around a report is not part of its suite's identity.
 r = two_reports(
     '<testsuites><testsuite name="s" failures="1"><testcase classname="k" name="x"><failure/></testcase></testsuite></testsuites>',
@@ -1200,6 +1233,13 @@ uv_log = "".join("2026-12-13T10:00:0%dZ %s\n" % (i, line) for i, line in enumera
     "cache restored from GitHub Actions cache with key: " + uv_key,
     "uv cache restored from GitHub Actions cache with key: " + uv_key,
     "This is unrelated prose about no cache found for key: a",
+    "Lookup only - skipping download",
+    "Cache found and can be restored from key: " + uv_key,
+    "Cache hit for: " + uv_key,
+    "##[warning]Failed to restore: key: private-sentinel",
+    "Cache not found for input keys: " + uv_key,
+    "##[error]Failed to save: key: private-sentinel",
+    "Failed to save screenshot: private-sentinel",
     "Cache hit occurred on the primary key no cache found, not saving cache.")))
 _gh_text, mm.gh_text = mm.gh_text, lambda cmd, what, parse=None: uv_log
 try:
@@ -1210,7 +1250,8 @@ finally:
 tag = " key#" + hashlib.sha1(uv_key.lower().encode()).hexdigest()[:8]
 no_cache = hashlib.sha1(b"no cache found").hexdigest()[:8]
 if so.getvalue().splitlines() != ["restore: miss" + tag, "restore: hit" + tag, "restore: hit" + tag,
-                                  "save: skipped (exact hit) key#" + no_cache] \
+                                  "lookup: only", "lookup: found" + tag, "restore: failed",
+                                  "restore: miss" + tag, "save: failed", "save: skipped (exact hit) key#" + no_cache] \
         or "setup-uv-1" in so.getvalue():
     bad.append("cachelog: setup-uv's restore lines misread\n" + so.getvalue())
 # cachelog, against a fake gh: from 2.97.0 gh prints no answer that holds a terminal escape
@@ -2592,8 +2633,10 @@ with tempfile.TemporaryDirectory() as t:
     got = json.loads(r.stdout) if r.returncode == 0 else {}
     if (got.get("failed_before") != got.get("failed_after")
             or got.get("fewer_reached_by") != ("all" if "all" in rose_checks(got) else "missed with a failure")
-            or not (got.get("verdict_code") or "").startswith("faster")
-            or ("_fewer_reached" if "all" in rose_checks(got) else "_missed_with_failure") not in got.get("verdict_code")):
+            or got.get("verdict_code") != "selected_runs_descriptive"
+            or got.get("omitted_passing_jobs") != [12, 0]
+            or not (got.get("reading_code") or "").startswith("faster")
+            or ("_fewer_reached" if "all" in rose_checks(got) else "_missed_with_failure") not in got.get("reading_code")):
         bad.append("compare --job: a planner failing before the leg should qualify through missed-with-a-failure: %r %r %r"
                    % (got.get("verdict_code"), got.get("fewer_reached_by"), (got.get("failed_before"), got.get("failed_after"))))
     # A run cancelled while queued (no jobs at all) also counts as missed with a failure.
@@ -3079,6 +3122,21 @@ got, r = _flaky_rows(rows, reps)
 t_ = [x for x in (got or {"tests": []})["tests"] if x["test"].endswith("::T")]
 if not t_ or t_[0]["alone_on_pull_requests"] != 3:
     bad.append("flaky: a failed run showing T passing should separate T's failures: %r" % t_)
+# If the suite says one failed but no case explains it, T might be
+# that failure. An apparent pass can't separate the three failures.
+for i in range(0, 7, 2):
+    reps[rows[i]["id"]] = {"r.xml": '<testsuite name="s" failures="1"><testcase classname="c" name="T"/></testsuite>'}
+got, r = _flaky_rows(rows, reps)
+t_ = [x for x in (got or {"tests": []})["tests"] if x["test"].endswith("::T")]
+if not t_ or t_[0]["alone_on_pull_requests"]:
+    bad.append("flaky: an unexplained suite failure supplied a pass: %r" % t_)
+# A teardown error may count the body and its teardown separately.
+# It must remain readable and count against the named test.
+reports = {row["id"]: {"r.xml": teardown if i % 2 else clean} for i, row in enumerate(rows)}
+got, r = _flaky_rows(rows, reports)
+teardown_hits = [x for x in (got or {}).get("tests", []) if x["test"].endswith("::test_teardown")]
+if len(teardown_hits) != 1 or teardown_hits[0]["alone_on_pull_requests"] != 3:
+    bad.append("flaky: a teardown error broke the history: %r %s" % (teardown_hits, r.stderr))
 # --short keeps the leg: T passing on Linux never separates T's failures on Windows.
 rows, reps = [], {}
 for i in range(7):
@@ -3248,6 +3306,113 @@ with tempfile.TemporaryDirectory() as t:
                 or v.get("timed_with_failed_job") != [[1, 5], [1, 5]]:
             bad.append("compare #11: a sibling failing at %ds: %r %r\n%s" % (when, code, v.get("timed_with_failed_job"),
                                                                            r.stdout[-600:] + r.stderr))
+    # Same ten jobs and failure rates on each side. Only which five runs
+    # failed lint changed. A comparison of green runs alone looks faster.
+    def selected_by_lint(base_id, fails_fast):
+        rows = []
+        for i in range(10):
+            fast = i < 5
+            outcome = "failure" if fast == fails_fast else "success"
+            rows.append(_cr(base_id + i, [_J("test", 0, 10 if fast else 100),
+                                          _J("lint", 0, 120, conclusion=outcome)], conclusion=outcome))
+        return rows
+
+    before, after = selected_by_lint(200, True), selected_by_lint(300, False)
+    flags = ("--job", "test", "--label", "self-hosted")
+    v, r = _cmp(t, before, after, *flags)
+    if (v.get("verdict_code") != "selected_runs_descriptive" or v.get("reading_code") != "faster"
+            or v.get("omitted_passing_jobs") != [5, 5] or v.get("failed_before") != [5, 10]
+            or v.get("failed_after") != [5, 10] or v.get("before_runs") != 5 or v.get("after_runs") != 5):
+        bad.append("compare: lint selected a false speedup: %r" % v)
+    text = run([M, "compare", "--before", t + "/b", "--after", t + "/a", *flags]).stdout
+    if "descriptive only" not in text or "failed, cancelled or rerun workflows left out (5 before, 5 after)" not in text:
+        bad.append("compare: missing explanation of failed-run selection: " + text)
+    # Only lint was rerun. Its retry must never erase a passing
+    # first-attempt test, or supply another timing.
+    for outcome in ("success", "failure"):
+        def retried(rows):
+            return [dict(row, run_attempt=2, conclusion=outcome,
+                         jobs=row["jobs"] + [dict(row["jobs"][1], run_attempt=2, conclusion=outcome, id=row["id"] * 100 + 2)])
+                    if row["conclusion"] == "failure" else row for row in rows]
+        v, r = _cmp(t, retried(before), retried(after), *flags)
+        if (v.get("verdict_code") != "selected_runs_descriptive" or v.get("omitted_passing_jobs") != [5, 5]
+                or v.get("before_runs") != 5 or v.get("after_runs") != 5):
+            bad.append("compare: lint rerun selected a false speedup: %r" % v)
+
+    # A failed prerequisite skipped test on the first attempt. Its first
+    # execution was a clean pass on the retry. It counts as omitted once.
+    def delayed(rows):
+        out = []
+        for x in retried(rows):
+            if x["run_attempt"] == 2:
+                test, lint, retry = x["jobs"]
+                skipped = dict(test, conclusion="skipped", started_at=None, completed_at=None)
+                passed = dict(test, run_attempt=2, id=test["id"] + 3)
+                x = dict(x, conclusion="success", jobs=[skipped, lint, dict(retry, conclusion="success"), passed])
+            out.append(x)
+        return out
+    v, r = _cmp(t, delayed(before), delayed(after), *flags)
+    if (v.get("verdict_code") != "selected_runs_descriptive" or v.get("omitted_passing_jobs") != [5, 5]
+            or v.get("before_runs") != 5 or v.get("after_runs") != 5):
+        bad.append("compare: first execution delayed until retry selected a false speedup: %r" % v)
+    # A rerun can hit the cache that its own first attempt missed. The
+    # run-level label cannot prove which state the omitted test saw.
+    retry_map = t + "/retries.json"
+    for selected, opposite in (("miss", "hit"), ("hit", "miss")):
+        states = {str(x["id"]): selected if x["conclusion"] == "success" else opposite for x in before + after}
+        open(retry_map, "w").write(json.dumps(states))
+        v, r = _cmp(t, retried(before), retried(after), *flags, "--cache", selected, "--cache-state", retry_map)
+        if (v.get("verdict_code") != "selected_runs_descriptive" or v.get("omitted_passing_jobs") != [5, 5]
+                or v.get("cache_counts", {}).get("before", {}).get(selected) != 5):
+            bad.append("compare: a retry's cache label erased an omitted pass: %r" % v)
+
+    # Same workload. Only the five slow runs before and five fast ones after
+    # have readable cache logs. Known misses are a separate control.
+    def green(rows):
+        return [dict(row, conclusion="success", jobs=row["jobs"][:1]) for row in rows]
+    cachefile = t + "/state.json"
+    pick = (*flags, "--cache", "hit", "--cache-state", cachefile)
+    for other in (None, "miss"):
+        states = {str(x["id"]): "hit" if x["conclusion"] == "success" else other
+                  for x in before + after if other or x["conclusion"] == "success"}
+        open(cachefile, "w").write(json.dumps(states))
+        v, r = _cmp(t, green(before), green(after), *pick)
+        want = {"hit": 5, "miss": 5 if other else 0, "unknown": 0 if other else 5}
+        if (v.get("verdict_code") != ("faster" if other else "selected_runs_descriptive")
+                or v.get("cache_counts") != {"before": want, "after": want}
+                or (v.get("before_median"), v.get("after_median")) != (100, 10)):
+            bad.append("compare: cache evidence selected a false speedup: %r" % v)
+    for data in ('[]', '{"1":"hit","1":"miss"}', '{"1":"private-sentinel"}', '{"private-sentinel":"hit"}', '{'):
+        open(cachefile, "w").write(data)
+        v, r = _cmp(t, before, after, *pick)
+        if r.returncode != 2 or "--cache-state" not in r.stderr or "private-sentinel" in r.stderr + r.stdout:
+            bad.append("compare: malformed cache map accepted or echoed")
+    for sibling in ("failure", "cancelled"):
+        def stopped(rows):
+            return [dict(row, conclusion="cancelled", jobs=[row["jobs"][0], dict(row["jobs"][1], conclusion=sibling)])
+                    if row["conclusion"] == "failure" else row for row in rows]
+        v, r = _cmp(t, stopped(before), stopped(after), *flags)
+        if (v.get("verdict_code") != "selected_runs_descriptive" or v.get("omitted_passing_jobs") != [5, 5]
+                or v.get("failed_after") != ([5, 10] if sibling == "failure" else [0, 5])
+                or v.get("cancelled_after") != ([0, 10] if sibling == "failure" else [5, 10])):
+            bad.append("compare: a cancellation selected a false speedup: %r" % v)
+    for extra, want in ((("--end",), "end_descriptive"), (("--ran", "test"), "ran_descriptive")):
+        v, r = _cmp(t, before, after, *flags, *extra)
+        if v.get("verdict_code") != want:
+            bad.append("compare: failed-run selection replaced %s: %r" % (want, v))
+    v, r = _cmp(t, before[:-1], after, *flags)
+    if v.get("verdict_code") != "not_enough_runs" or v.get("before_median") is not None:
+        bad.append("compare: a passing job in a failed run filled the minimum: %r" % v)
+    # Another label, a failed first execution and a failed namesake
+    # remain ineligible. A first pass on attempt two is an omitted pass.
+    other = [_cr(500, [_J("test", 0, 50, labels=("other",))], conclusion="failure"),
+             _cr(501, [_J("test", 0, 50, attempt=2)], attempt=2, conclusion="failure"),
+             _cr(502, [_J("test", 0, 50), _J("test", 0, 10, conclusion="failure")], conclusion="failure"),
+             _cr(503, [_J("test", 0, 50, conclusion="failure"), _J("test", 70, 10, attempt=2)], attempt=2)]
+    v, r = _cmp(t, before + other, after[:5], *flags)
+    if v.get("omitted_passing_jobs") != [6, 0] or v.get("verdict_code") != "selected_runs_descriptive":
+        bad.append("compare: counted jobs outside the measured cohort: %r" % v)
+
     # A green rerun whose second attempt ran on another pool.
     before = [_cr(3000 + i, [_J("test", 0, 100 + i)]) for i in range(5)]
     after = [_cr(4000 + i, [_J("test", 0, 50 + i)]) for i in range(5)]
@@ -3378,7 +3543,9 @@ with tempfile.TemporaryDirectory() as t:
                 rows.append(_cr(base_id + i, [_J("test", 0, secs, labels=("self-hosted", "L"))]))
         return rows
     v, r = _cmp(t, retried(24000, False), retried(25000, True), "--job", "test", "--label", "L")
-    if "_routing_changed" not in (v.get("verdict_code") or ""):
+    if (v.get("verdict_code") != "selected_runs_descriptive" or "_routing_changed" not in (v.get("reading_code") or "")
+            or v.get("omitted_passing_jobs") != [10, 10] or v.get("off_runner_before") != [0, 20]
+            or v.get("off_runner_after") != [10, 20]):
         bad.append("compare #39: pushes first reaching test on a retry weren't counted: %r %r"
                    % (v.get("verdict") or v, (v.get("off_runner_before"), v.get("off_runner_after"))))
     # Routing the other way (more runs on L after), and a matrix with a leg on L in every run.
@@ -3715,7 +3882,12 @@ with tempfile.TemporaryDirectory() as t:
                 rows.append(_cr(base_id + i, [_J("test", 0, secs, labels=("L",))]))
         return rows
     v, r = _cmp(t, jobless(82000, False), jobless(83000, True), "--job", "test", "--label", "L")
-    if "_routing_changed" not in (v.get("verdict_code") or ""):
+    # The failed first executions before are not missing clean passes.
+    # The jobs delayed until the second attempt after are. Keep the
+    # routing warning on the reading beneath the descriptive verdict.
+    if (v.get("verdict_code") != "selected_runs_descriptive" or "_routing_changed" not in (v.get("reading_code") or "")
+            or v.get("omitted_passing_jobs") != [0, 12] or v.get("off_runner_before") != [0, 24]
+            or v.get("off_runner_after") != [12, 24]):
         bad.append("compare: a jobless first attempt counted as on the runner: %r %r"
                    % (v.get("verdict"), (v.get("off_runner_before"), v.get("off_runner_after"))))
     # Without --label, the refusal names the run that showed the other runner.
@@ -4066,6 +4238,36 @@ with tempfile.TemporaryDirectory() as t:
     if d_ != 0 or (e_.get("passed_runs"), e_.get("ended_runs")) != (1, 2):
         bad.append("split: a push run's failure, or a run with no file: %r %r"
                    % (d_, (e_.get("passed_runs"), e_.get("ended_runs"))))
+    # A display-name filter can scope the cost, never make a failed commit pass.
+    hidden = dict(push_fail[2], name="Lint", path=".github/workflows/lint.yml")
+    for sha, expected in ((hidden["head_sha"], 0), ("9" * 40, 1)):
+        sample = push_fail[:2] + [dict(hidden, head_sha=sha)]
+        got = json.loads(_split(t, sample, "--workflow", "CI", "--json").stdout)
+        if got["runs"] != 2 or got["passed_runs"] != 2 or got["wait_all_workflows_commits"] != expected:
+            bad.append("split: filtered failure changed the wrong commit or the scope of job totals")
+    # A third check fetched after closure may belong to the same PR.
+    # Without proof, neither dropping its time nor counting two waits is safe.
+    slow = dict(late[2], conclusion="success", jobs=[_job("integration", 20, 21, 600)])
+    for sample in (late[:2] + [slow], [slow, dict(slow, id=15, event="pull_request_target")] + late[:2]):
+        got = json.loads(_split(t, sample, "--json").stdout)
+        if (got["pr_commits"], got["wait_all_workflows_commits"], got.get("wait_all_workflows_ambiguous_commits")) != (1, 0, 1):
+            bad.append("split: an ambiguous third workflow shortened or duplicated a PR wait")
+    confirmed = dict(slow, pull_requests=[42])
+    for conclusion in ("skipped", "neutral", "failure", "cancelled", "action_required"):
+        sample = late[:2] + [dict(confirmed, conclusion=conclusion, jobs=[])]
+        got = json.loads(_split(t, sample, "--json").stdout)
+        separate = conclusion in ("skipped", "neutral")
+        if (got["wait_all_workflows_commits"] or got.get("wait_with_skips_commits") != int(separate)
+                or got.get("wait_with_skips_median") != (20 if separate else None)):
+            bad.append("split: wrong all-checks eligibility for " + conclusion)
+    got = json.loads(_split(t, late[:2] + [confirmed], "--json").stdout)
+    if got["wait_all_workflows_median"] != 600:
+        bad.append("split: the confirmed slow workflow didn't set the finish")
+    for jobs in ([], [dict(slow["jobs"][0], completed_at=None)],
+                 [slow["jobs"][0], dict(slow["jobs"][0], name="extra", completed_at=None)]):
+        got = json.loads(_split(t, late[:2] + [dict(confirmed, jobs=jobs)], "--json").stdout)
+        if got["wait_all_workflows_commits"] or got.get("wait_all_workflows_incomplete_commits") != 1:
+            bad.append("split: an incomplete workflow supplied an all-checks wait")
     # Pushes per PR: a run keyed by branch on a commit a numbered run counts isn't another PR.
     pp = []
     for k, (sha, prs, ev) in enumerate(((1, [42], "pull_request"), (2, [42], "pull_request"), (2, [], "pull_request_target"))):
@@ -4350,6 +4552,51 @@ with tempfile.TemporaryDirectory() as t:
     if r.returncode != 2 or "before only: M" not in r.stderr or "after only: N" not in r.stderr:
         bad.append("compare --ran gate: a runner only failed tests used went unread\n" + r.stdout + r.stderr)
 
+# Equal weekly totals, once clustered and once spread out. Using only the
+# first and last run would report 35 and 12 minutes/day for identical work.
+with tempfile.TemporaryDirectory() as t:
+    def week(day, offset, spread, window):
+        rows = []
+        for i in range(7):
+            start = day + i * spread
+            job = dict(name="test", conclusion="success", labels=["linux"], runner_name="r",
+                       created_at=_at(start), started_at=_at(start), completed_at=_at(start + 600))
+            rows.append(dict(_cr(offset + i, []), jobs=[job], created_at=_at(start),
+                             run_started_at=_at(start), updated_at=_at(start + 600), fetch_window=window))
+        return rows
+
+    first = _ts_of("2026-10-01T00:00:00Z")
+    before = week(first, 100, 8 * 3600, "2026-10-01..2026-10-07")
+    after = week(first + 7 * 86400, 200, 86400, "2026-10-08T02:00:00+02:00..2026-10-15T00:00:00Z")
+    v, r = _cmp(t, before, after)
+    if any(v.get("runner_minutes_a_day_" + side) != 10 or v.get("span_basis_" + side) != "fetch window"
+           for side in ("before", "after")):
+        bad.append("compare: quiet days changed the weekly cost: %r" % v)
+    for path in (t + "/b", t + "/a"):
+        got = json.loads(run([M, "split", "--in", path, "--json"]).stdout)
+        if (got["span_days"], got["runs_per_day"], got.get("span_basis")) != (7, 1, "fetch window"):
+            bad.append("split: missing quiet days in " + path)
+    sparse = [dict(row, fetch_window="2026-10-08..2026-12-07") for row in after[:5]]
+    v, r = _cmp(t, before, sparse)
+    text = run([M, "compare", "--before", t + "/b", "--after", t + "/a"]).stdout
+    if v.get("runner_minutes_a_day_after") != 50 / 61 or "0.819672 after (fetch window)" not in text:
+        bad.append("compare: sparse usage rounded to a whole minute: " + text)
+    single = dict(before[0], fetch_window="2026-10-01")
+    differential.write(t + "/one", [single])
+    got = json.loads(run([M, "split", "--in", t + "/one", "--json"]).stdout)
+    if (got["span_days"], got["runs_per_day"]) != (1, 1):
+        bad.append("split: a single run on a whole day should give one push a day")
+    for label in ("<=2026-10-07", "bad..date", "2026-10-01..2026-10-02", None):
+        rows = [dict(row, fetch_window=label) for row in before]
+        if mm.rate_span(rows) != (2, "first to last run"):
+            bad.append("rate_span used a partial or invalid window: %r" % label)
+    if mm.rate_span(before[1:] + [single]) != (2, "first to last run"):
+        bad.append("rate_span treated two windows as one")
+    if mm.rate_span([dict(single, fetch_window="2026-09-30")]) != (0, "first to last run"):
+        bad.append("rate_span included midnight after the final date")
+    if mm.rate_span([]) != (0, "first to last run"):
+        bad.append("rate_span invented days for an empty history")
+
 # #22: a side fetched without --created is refused; one that records its window is named;
 # a file that records nothing (hand-built, or an older measure.py's) is compared, and says so.
 with tempfile.TemporaryDirectory() as t:
@@ -4432,6 +4679,9 @@ with tempfile.TemporaryDirectory() as t:
     v, r = _cmp(t, before, two_jobs)
     if v.get("verdict_code") != "faster_jobs_changed":
         bad.append("compare #36: steps that changed with the jobs qualified twice: %r" % v.get("verdict_code"))
+    v, r = _cmp(t, before, two_jobs, "--job", "test")
+    if v.get("verdict_code") != "faster_jobs_changed_work_differs":
+        bad.append("compare: a named job lost steps while a new job appeared: %r" % v)
     xml = lambda names: '<testsuite name="s" tests="%d">%s</testsuite>' % (
         len(names), "".join('<testcase classname="c" name="%s"/>' % n for n in names))
     def reports(rows, odd=None):
@@ -4440,6 +4690,24 @@ with tempfile.TemporaryDirectory() as t:
             open("%s/rep/%d/r.xml" % (t, x["id"]), "w").write(xml(["a", "b"] + (["c"] if x["id"] == odd else [])))
     reports(before + after)
     v, r = _cmp(t, before, after, "--job", "test", "--tests", t + "/rep")
+    for marker in ("<flakyFailure/>", "<failure/>", "<error/>", "<rerunError/>"):
+        rid = after[3]["id"]
+        open("%s/rep/%d/r.xml" % (t, rid), "w").write(
+            xml(["a", "b"]).replace('name="b"/>', 'name="b">%s</testcase>' % marker))
+        check, rr = _cmp(t, before, after, "--job", "test", "--tests", t + "/rep")
+        if check.get("verdict_code") != "selected_runs_descriptive" or check.get("junit_flagged_runs") != [rid]:
+            bad.append("compare: %s in one timed report went unflagged: %r" % (marker, check))
+    for x in before + after:
+        open("%s/rep/%d/r.xml" % (t, x["id"]), "w").write(subtests % 4)
+    check, rr = _cmp(t, before, after, "--job", "test", "--tests", t + "/rep")
+    if (check.get("verdict_code") != "faster" or "junit_flagged_runs" in check
+            or check.get("junit_extra_count_runs") != sorted(x["id"] for x in before + after)):
+        bad.append("compare: stable subtest totals were treated as failures: %r" % check)
+    open("%s/rep/%d/r.xml" % (t, after[3]["id"]), "w").write(subtests % 3)
+    check, rr = _cmp(t, before, after, "--job", "test", "--tests", t + "/rep")
+    if check.get("verdict_code") != "faster_work_differs" or check.get("work_sets", {}).get("tests") != [1, 2]:
+        bad.append("compare: changed subtest totals allowed a plain verdict: %r" % check)
+    reports(before + after)
     reports([after[3]], odd=after[3]["id"])
     v2, r2 = _cmp(t, before, after, "--job", "test", "--tests", t + "/rep")
     shutil.rmtree("%s/rep/%d" % (t, before[0]["id"]))

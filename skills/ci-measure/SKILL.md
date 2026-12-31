@@ -4,7 +4,7 @@ description: Use when a CI change needs a baseline before work starts, when some
 license: MIT
 compatibility: Needs Python 3.9+ and the GitHub CLI (gh), authenticated. Reads GitHub Actions runs.
 metadata:
-  version: "0.1.0"
+  version: "0.4.0"
   homepage: https://github.com/usejog/joggernaut
 ---
 
@@ -88,13 +88,18 @@ the agent may not run the script's GitHub calls"); a verdict still needs
 3. Read where the time goes, so you measure the part the fix touches:
    `python3 scripts/measure.py split --in .joggernaut/before.jsonl`.
 4. Record the tests that ran, by name, from the JUnit XML the suite already
-   writes. Download every report of one run, from every job and matrix leg
-   into a new, empty folder
-   (`gh run download RUN_ID -D .joggernaut/junit-before`), and check that
-   each test job's report is there. If the suite writes no report, record the
-   test count from the runner's summary line, and say plainly that test
-   preservation is **unverified**: a count can't show one test lost and
-   another added.
+   writes. List expected report artifacts by job and matrix leg. Use a
+   fresh folder per leg, with the same relative paths on both sides.
+   For each artifact, substitute its exact name and a stable leg name.
+
+   ```sh
+   gh run download RUN_ID --name ARTIFACT -D .joggernaut/junit-before/LEG
+   ```
+
+   Confirm the run and attempt. A replayed report or a missing leg
+   leaves preservation **unverified**. If the suite writes no report,
+   give the runner's test count and mark preservation unverified too.
+   One new test could replace a lost one without changing that count.
 5. Write `.joggernaut/baseline.md`: the workflow, job and runner label
    measured, the run count, the median and the slowest runs as `split`
    printed them, the test count, and the exact commands that reproduce it.
@@ -156,8 +161,11 @@ under a merge-commit policy, ask before adding them.
    including the fix only if that base does: the
    line `HEAD is now at … Merge HEAD into BASE` that `actions/checkout`
    prints names the base, and `git merge-base --is-ancestor FIX_SHA BASE`
-   checks it (a pull request could also bring the fix in itself or undo
-   it; this rule doesn't look at that). Do that for each after-side run of
+   checks it. Use the commit that landed, including a squash or merge
+   commit. Exit 0 confirms ancestry. Treat exit 1 as a negative only
+   with sufficient history. A missing object, error or shallow boundary
+   can leave the answer unknown. Apply the same rule to reverts. Do
+   this for each after-side run of
    a pull request, and leave
    out runs whose base lacks the fix, or whose checkout prints no such line
    (mark those unknown); a run's time alone doesn't show it. Keep a failed
@@ -186,12 +194,24 @@ under a merge-commit policy, ask before adding them.
    cold-cache and warm-cache runs separately when the change touches caching
    (`--cache-state` takes a JSON map of run id to `hit` or `miss`, built with
    `measure.py cachelog`), so a cache fix shows its warm-up cost too.
+   Verify that the step restored files. Leave probes, ambiguous matches
+   and failed transfers out of the map. Report `cache_counts` for each
+   side. Unknowns make the comparison descriptive. Always show the
+   unfiltered result too, since the share of hits can change.
+
+   **Check the runner behind the label.** A hosted image can change
+   during a comparison. If that could explain the result, compare
+   `Set up job` → `Runner Image`, the linked software list and the
+   relevant compiler or runtime on each side. Compare matching groups.
+   If they don't overlap, report the times and leave attribution open.
+   For an intentional machine change, hold the workload fixed and
+   compare cost as well as wait.
 2. Compare:
 
    ```sh
    python3 scripts/measure.py compare --before .joggernaut/before-fix.jsonl \
      --after .joggernaut/after-fix.jsonl --workflow "CI" --event pull_request \
-     --base main --label ubuntu-latest [--job "test"] [--ran "test"]
+     --base main --label ubuntu-latest
    ```
 
    If the timed runs ran different sets of jobs within a side (a path
@@ -217,6 +237,22 @@ under a merge-commit policy, ask before adding them.
    workflow's diff explains it. With `--end`, the reading also gives the
    job's own duration in the same runs, to report beside it.
 
+   With `selected_runs_descriptive`, show the medians and the reason
+   for withholding a speed claim. A failed, cancelled or rerun workflow
+   can exclude a job that passed the first time it ran, even if a
+   prerequisite delayed it until a retry. Give the omitted counts.
+   Losing fast jobs before and slow jobs after can produce an apparent
+   win on identical work even when failure rates match.
+
+   Where selection varies, use `--tests DIR` with every timed run's
+   reports under `DIR/RUN_ID/`. Check `junit_flagged_runs` for failures,
+   errors or retries, including in green runs. Step 3 checks only the
+   reports you give it. One clean pair cannot certify the whole window.
+
+   For runner-minutes a day, report the span used on each side.
+   Compare complete windows with the same selection rules. A capped
+   baseline ending at `<=END` can leave out quiet days.
+
    It prints the medians, the slowest runs (below 20 runs a side, the
    smaller side's slowest run and the larger side's typical slowest of that
    many; the slowest 5% from 20; provisional below 100), the Hodges-Lehmann
@@ -224,7 +260,8 @@ under a merge-commit policy, ask before adding them.
    and why, the failure rate and the runner-minutes per run on each side (unrounded, and
    rounded up per job as GitHub bills its hosted runners; price another
    provider's runners at its own rate and rounding), and
-   one verdict with the run count: **median faster** (with ", but more runs
+   either a descriptive reading as above or a verdict with the run
+   count. The verdicts are **median faster** (with ", but more runs
    failed after" when the failure rate rose within chance), **median slower**,
    **mixed** (the runs tend one way, the median went the other or nowhere),
    **no measurable change yet** (more runs can tighten it), **not enough runs
@@ -250,10 +287,18 @@ under a merge-commit policy, ask before adding them.
    python3 scripts/measure.py tests --before .joggernaut/junit-before --after .joggernaut/junit-after
    ```
 
-   It exits non-zero if any test stopped running (including one now skipped)
-   or any new failure appeared: a test failing, a test that now passes only on a retry, or a rise in suite errors (by kind, or in a suite's declared errors and failures, at any level), and refuses an empty report, a before report where no test ran or only errors show (a collection failure), and one that declares more skips than its cases mark. A test that ran (passed, or failed an assertion) and now shows only an error counts as stopped running: an error alone doesn't show its body ran. A test is known by its report's path (shard numbers
-   blanked), its suites (including `<testsuites>` groups with a `name` or
-   `file`), class, file (its own, or the nearest suite's) and name. A
+   A missing or newly skipped test, a new failure, an additional retry
+   or an increase in suite errors fails the comparison. An error alone
+   cannot show the test body ran. The tool refuses empty reports,
+   baselines without an executed test and unexplained skipped counts.
+   Some reporters count more outcomes than they name. Pytest can count
+   subtests or a teardown error separately. Changed unexplained totals
+   leave preservation unverified. For stable totals, verify any unnamed
+   subtests separately.
+
+   A test is known by its report's path (shard numbers
+   blanked), its suites (including `<testsuites>` groups with a `name`,
+   `package` or `file`), class, file (its own, or the nearest suite's) and name. A
    different file named by an outer suite stays with that suite, so a
    removed test can't hide behind an added one with another
    name; two tests that share all of these can't be told apart. A suite error

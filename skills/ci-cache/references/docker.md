@@ -6,6 +6,19 @@ changes without printing their values. Read only the BuildKit timing and
 cache status lines needed. An imported cache can still miss the expensive
 layer. Trace that layer's inputs back through its stages to the first miss.
 
+## Check the inputs first
+
+The default Git context in `docker/build-push-action` reads the Git
+revision. Earlier workspace edits, including generated files and changes
+to `.dockerignore`, won't enter that context. If the image needs them,
+review everything a path context would send before proposing an explicit
+checkout and path. Check a known changed file inside the resulting image.
+
+A layer hit and a warm package cache are different observations. The
+GitHub Actions exporter leaves out `RUN --mount=type=cache` contents by
+default. On a fresh builder, use a dependency change that forces the
+install layer to run. Measure downloads separately from layer restores.
+
 ## What would make the next build faster?
 
 - **Every fresh builder starts cold.** Check whether the builder already

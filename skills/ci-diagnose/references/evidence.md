@@ -1,7 +1,7 @@
 # Evidence for ci-diagnose
 
-Public posts this skill relies on, each re-read at its link on 23 Nov 2026. Numbers are as
-the source states them; we did not reproduce them.
+We checked the first table on 23 Nov 2026. Later additions carry their
+own dates. The figures come from the authors who reported them.
 
 Grades: **A** measured, first person, named repository or company; **B**
 measured, first person, unnamed; **C** vendor or company figures without a
@@ -29,3 +29,22 @@ marked "GitHub docs" or "Go's docs" in `SKILL.md` rests on one of these.
 - [GitHub Docs: Actions limits](https://docs.github.com/en/actions/reference/limits): concurrent jobs on standard hosted runners are capped by plan (Free: 20, of them 5 macOS).
 - [GitHub Docs: GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions): "Standard GitHub-hosted runners in public repositories" and "Self-hosted runners" remain free; storage is billed on its own terms.
 - [actions/setup-node README](https://github.com/actions/setup-node/blob/main/README.md): "Caching for npm dependencies is automatically enabled when your `package.json` contains either `devEngines.packageManager` field or top-level `packageManager` field set to `npm`, and no explicit cache input is provided." (Breaking changes in V6); V5 "Enabled caching by default with package manager detection if no cache input is provided." `package-manager-cache: false` turns it off.
+
+## Sources checked on 30 Dec 2026
+
+These are the authors' results. We did not reproduce them.
+
+| Source | What it reports | Grade |
+|---|---|---|
+| [LightGBM #6843](https://github.com/lightgbm-org/LightGBM/pull/6843) | Its ARM wheel job took about 60–90 minutes under emulation and about 15 on native ARM. The provider changed and more tests ran. No run count given. | A |
+
+### How to check the result
+
+- [GitHub required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) — Check the test merge or head as applicable. Both a check and a commit status must pass when they share a required name.
+- [GitHub branch protection](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) — A repository can require results from a specific app.
+- [GitHub target event revisions](https://github.blog/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/) — The default branch supplies the workflow and `GITHUB_SHA` for `pull_request_target` on GitHub.com.
+- [GitHub event policies](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/) — Affected public repositories can see blocked target events in Policy insights.
+- [GitHub hosted images](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners#preinstalled-software-for-github-owned-images) — Preinstalled software changes during a rollout. The job links to the actual image it used.
+- [GitHub detailed usage](https://docs.github.com/en/billing/reference/billing-reports#detailed-usage-report) — The report groups spend by fields including date, SKU and workflow, with discounts and net amounts. It lacks a PR dimension.
+- [Actions workflow runs](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow) — The `created` filter selects runs within a date range.
+- [GitHub date filters](https://docs.github.com/en/search-github/getting-started-with-searching-on-github/understanding-the-search-syntax) — Ranges can use dates or explicit times with UTC offsets.

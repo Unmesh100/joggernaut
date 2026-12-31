@@ -3,11 +3,13 @@
 The same in every skill's folder, so a skill installed alone can measure.
 `MEASURE` below means `python3 <this skill's folder>/scripts/measure.py`: the
 copy beside this file, not a script in the repository being measured. Run it
-from the root of the repository being measured; it writes to `.joggernaut/`
-there and adds that folder to `.git/info/exclude`, so nothing gets committed.
+from the repository root. `fetch` writes under `.joggernaut/` and adds
+the folder to `.git/info/exclude`. Keep any manual downloads private
+and outside commits.
 
-Needs Python 3.9+ and the GitHub CLI, logged in (`gh auth status`). If `gh`
-isn't logged in, stop and ask the person to run `gh auth login`.
+Local reports need Python 3.9+. For authorized live reads, also check
+the GitHub CLI login with `gh auth status`. If it fails, ask the person
+to sign in before making those calls.
 
 ## Contents
 
@@ -22,14 +24,20 @@ isn't logged in, stop and ask the person to run `gh auth login`.
 
 Some teams guard what their agents run. `fetch` and `cachelog` run `gh`, and
 `fetch` runs `git` to check that its output isn't tracked. Everything else
-only reads files. To describe runs without letting the script call
-anything, save GitHub's own answers with plain GET calls you run yourself,
-then point `split` (or `flaky`) at the folder: with a folder, the script
-never imports `subprocess` and starts no process. Whether a guard may allow
-the file at all is the person's policy; ask, and don't work around a guard.
+only reads files. If the person's policy permits direct GET calls,
+save GitHub's answers and point `split` or `flaky` at that folder.
+With a folder the script starts no process. Respect restrictions on
+the script itself. For offline work, use only supplied files.
 
 ```sh
-mkdir -p .joggernaut/saved   # untracked: git ls-files .joggernaut must list nothing
+(
+set -eC  # stop on error and refuse to overwrite files
+umask 077
+tracked=$(git ls-files .joggernaut)
+test -z "$tracked"
+test ! -L .joggernaut
+mkdir -p .joggernaut
+mkdir .joggernaut/saved  # must be new
 gh api --method GET --paginate --slurp repos/OWNER/NAME/actions/workflows/ci.yml/runs \
   -f event=pull_request -f status=completed -f per_page=100 \
   -f created='START..YYYY-MM-DDTHH:MM:SSZ' > .joggernaut/saved/runs.json   # a few days; every page in one file
@@ -37,7 +45,10 @@ gh api --method GET --paginate --slurp repos/OWNER/NAME/actions/workflows/ci.yml
 gh api --method GET --paginate --slurp repos/OWNER/NAME/actions/runs/RUN_ID/jobs \
   -f filter=all -f per_page=100 > .joggernaut/saved/jobs-RUN_ID.json
 MEASURE split --runs-dir .joggernaut/saved
+)
 ```
+
+If a step fails, stop. Use a fresh directory for the next download.
 
 Keep the `jobs-RUN_ID.json` name for empty job lists. The file name is
 the only way to tell which run an empty page belongs to. Overlapping
@@ -120,7 +131,9 @@ now read by this `fetch`, which refuses any still going. Then the window
 after the merge:
 
 ```sh
-MEASURE fetch ...the baseline's recorded options... --out .joggernaut/before.jsonl &&
+# Replace the first command with the baseline's exact fetch.
+MEASURE fetch --repo OWNER/NAME --workflow ci.yml --event pull_request --limit 150 \
+  --created '<=YYYY-MM-DDTHH:MM:SSZ' --out .joggernaut/before.jsonl &&
 MEASURE fetch --repo OWNER/NAME --workflow ci.yml --event pull_request \
   --created 'MERGE-TIME..WINDOW-END' --out .joggernaut/after.jsonl   # times as YYYY-MM-DDTHH:MM:SSZ
 ```
@@ -144,6 +157,9 @@ record the same way on both sides:
   the merge commit.
 - On the after side, also require the fix in that base or commit
   (`git merge-base --is-ancestor FIX_SHA BASE`), with no revert of it there.
+  Use the actual landed SHA. A negative ancestry result across a shallow
+  boundary or an error leaves the answer unknown. Check the fix and
+  any reverts with adequate history before counting that run.
 - On the after side, a run that passed but prints no such line is unknown:
   leave it out. A failed or cancelled run that stopped before that line
   (before checkout, or in it) stays: it is never timed, and its failure or
@@ -155,10 +171,11 @@ same `--event` as the fetches (`pull_request` unless you gave another):
 
 ```sh
 MEASURE compare --before .joggernaut/before-fix.jsonl --after .joggernaut/after-fix.jsonl \
-  --event pull_request --base main --label RUNNER-LABEL [--job NAME] &&  # always pass the runner label; add --job when jobs run on different runners
+  --event pull_request --base main --label RUNNER-LABEL &&
 MEASURE tests --before JUNIT-BEFORE --after JUNIT-AFTER   # each downloaded into a new, empty folder
 ```
 
+Add `--job NAME` to `compare` when jobs run on different runners.
 Choose the window before looking (a day or two after the merge, say), and
 fetch it only once it has ended and every run created in it has finished;
 `fetch` refuses it otherwise, and refuses a window with more runs than
@@ -168,6 +185,21 @@ change at all. `fetch` records its window on each run (`fetch_window`), and
 `compare` refuses a side fetched without `--created`; a file that records
 none (an older `measure.py`'s, or one built by hand) is compared, with a
 line saying how its sides were read isn't known.
+
+**Daily rates.** A common `START..END` window includes quiet time at
+both ends. A date includes its whole UTC day, and a timestamp names an
+instant. A single date covers one day. For example, 70 runner-minutes
+during two busy days of a seven-day window average 10 per day.
+`split --json` gives the exact span in `span_seconds` and labels it in
+`span_basis`. The daily runner-minute averages in `compare --json` use
+`span_basis_before` and `span_basis_after`. Where a window is one-sided,
+mixed, missing or inconsistent, both commands fall back to the first
+and last observed run starts. Below one day neither gives a rate.
+
+A window label alone can't prove a supplied file is complete. Check
+the fetch and any filters. These rates describe the selected runs.
+For cost comparisons use complete windows, include failed and cancelled
+work, and check whether push volume changed.
 
 If a workflow changed its display name, select it by file name
 (`--workflow ci.yml`). `compare` refuses a selection that leaves out runs
@@ -203,14 +235,24 @@ with counts, so matrix legs count):
   over the whole workflow, so a job whose slow runs start failing or being
   cancelled can't leave only its fast ones to time.
 
-The same jobs can still run different tests (per-pull-request test
-selection inside a job); only `MEASURE tests` shows that, and only for the
-reports compared, and it passes a run that ran more tests. Where selection
-can vary inside a job, pass `compare --tests DIR`, a folder holding one
+A pair of reports covers only those two runs. Where test selection
+can vary, pass `compare --tests DIR`, a folder holding one
 folder per run id with that run's JUnit XML (as `flaky --reports` reads
-them): every timed run needs its report, and when the timed runs didn't all
-run the same tests (by name, as `tests` keys them, with their counts) the
-verdict ends in `_work_differs`. The same check runs on steps, always: when
+them). Verify the run, attempt and leg for every artifact. Check the
+test task executed. A cache can replay both a log and its XML. Repeated
+suite timestamps and identical timings warrant a check of the task log.
+If freshness is unknown, report test preservation as unverified.
+
+Every timed run needs its report. `junit_flagged_runs` identifies runs
+with failures, errors or retries, even if the workflow passed. Resolve
+these before claiming a win. Some reporters count subtests without
+listing them individually. `junit_extra_count_runs` identifies reports
+whose totals exceed their case count even after allowing one extra
+outcome per errored case for teardown. Stable extra counts cannot tell
+which subtests ran. Check the source or a more detailed report.
+
+Differences in test names, copy counts or extra counts qualify the
+timing with `_work_differs`. The same check runs on steps, always: when
 the timed jobs didn't all run the same steps (an `if:` on a step, such as a
 site build on some paths; the run file records each step's conclusion), the
 verdict ends in `_work_differs`, and `work_sets` gives the count of sets a
@@ -229,7 +271,14 @@ Only a separate shard marker loses its number (`linux-shard-2`, not
 named by run id or commit), and a step named with a per-run expression
 makes each run its own set. A step a cache hit skips is the cache's
 effect: time hits and misses apart, each with both options
-(`--cache-state STATE.json --cache hit`, then `--cache-state STATE.json --cache miss`). `compare` also counts each side's runs cancelled with no
+(`--cache-state STATE.json --cache hit`, then `--cache-state STATE.json --cache miss`).
+Use a JSON object with one entry per classified run, such as
+`{"123":"hit","124":"miss"}`. Omit unknowns. `cache_counts` gives hits,
+misses and unknowns among otherwise eligible successful runs. Any
+unknown makes this timing descriptive. Compare all runs too. Even with
+complete evidence, a quicker hit can hide a drop in the hit rate.
+
+`compare` also counts each side's runs cancelled with no
 failure (a newer push, a concurrency group): they are in neither the
 timings nor the failure rate. When the share cancelled rose beyond chance
 (the failure check's one-sided exact test), over the workflow or among a
@@ -276,11 +325,24 @@ whose first attempt didn't run it on that runner (it ran elsewhere, or only
 on a retry); a change beyond chance either way ends a faster or mixed
 verdict in `_routing_changed`, and any such run means the verdict holds only
 if the same pushes reach the runner on both sides, which counts can't show.
-`--job` times the job's own duration even when another job in the run
-failed (dropping those runs would let a failure pattern choose the timed
-ones), unless a job of the same name failed (another matrix leg); it counts
-them, and a job that failed before the timed one started (it could have been
-its input) ends the verdict in `_after_failed_job`.
+For `--job`, the job and run must both pass on the first attempt.
+A different job allowed to fail in a green run still counts in the
+failure check. If it failed before the measured job started, it could
+have been an input (`_after_failed_job`). A failure under the same
+job name, including a matrix leg, excludes the run.
+
+For a failed, cancelled or rerun workflow, check the first attempt
+that actually ran the job. A failed prerequisite may have skipped it
+on attempt one. If the job passed on its first execution and otherwise
+qualified, `omitted_passing_jobs` counts it once. A retry might use
+a cache the first attempt saved, so a run-level cache label cannot
+rule out that omission. Never include a retry in the timing sample.
+
+With omitted passes the comparison becomes `selected_runs_descriptive`. The original reading
+describes the successful runs alone. A different set of failures can
+change that reading even if both failure rates are identical. The
+minimum sample and invalidity checks still apply. `--ran` and `--end`
+keep their own descriptive labels.
 
 `compare` needs at least 5 successful comparable runs a side. Those are the
 runs it times; `--label`, `--job` and `--cache` choose them. The failure rate

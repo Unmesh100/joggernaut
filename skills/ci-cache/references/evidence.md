@@ -61,3 +61,27 @@ marked "GitHub docs" or "Go's docs" in `SKILL.md` rests on one of these.
 - [Turborepo: `run` reference](https://turborepo.dev/docs/reference/run) and [caching](https://turborepo.dev/docs/crafting-your-repository/caching): `--summarize` writes a JSON file in `.turbo/runs` with each task's hashes; "Comparing two summaries will show why two task's hashes are different."
 - [Nx's static summary for multiple tasks](https://github.com/nrwl/nx/blob/e9ca555e934d5cc6907a89b5f168bd6278896faf/packages/nx/src/tasks-runner/life-cycles/static-run-many-terminal-output-life-cycle.ts#L104) reports the cached task count and the total together.
 - [Nx: troubleshoot cache misses](https://nx.dev/docs/kb/troubleshoot-cache-misses): how Nx decides a task is cacheable and which files a task's hash takes in.
+
+## Sources checked on 30 Dec 2026
+
+These are the authors' results. We did not reproduce them.
+
+| Source | What it reports | Grade |
+|---|---|---|
+| [Dictus Desktop #154](https://github.com/getdictus/dictus-desktop/pull/154) | An exact match left 519 crates compiling on Windows x64. After fixing the directory, three warm trials compiled five crates each. The branch matrix was smaller. | A |
+
+### How to check the result
+
+- [Actions cache inputs and versions](https://github.com/actions/cache) — A lookup can skip the download. Compression and paths affect version compatibility.
+- [Actions restore implementation](https://github.com/actions/cache/blob/main/src/restoreImpl.ts) — The action can set the exact-match output on a lookup.
+- [Actions save implementation](https://github.com/actions/cache/blob/main/src/saveImpl.ts) — An exact-match message can come from the saved lookup state.
+- [Actions cache client](https://github.com/actions/toolkit/blob/main/packages/cache/src/cache.ts) — A matched key can precede a failed download or extraction.
+- [GitHub cache inventory](https://docs.github.com/en/rest/actions/cache#list-github-actions-caches-for-a-repository) — Each entry includes a ref, key, version and last access time.
+- [GitHub file hashes](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#hashfiles) — A pattern with no matching files gives an empty string.
+- [GitHub cache access](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache) — A fork PR can access caches from its base branch.
+- [Cargo home](https://doc.rust-lang.org/cargo/guide/cargo-home.html) — The home directory can hold credentials and both compressed and extracted dependencies.
+- [npm clean install](https://docs.npmjs.com/cli/v11/commands/npm-ci/) — An existing `node_modules` is removed before installation.
+- [setup-node caching](https://github.com/actions/setup-node#caching-global-packages-data) — The action can enable npm download caching from package metadata.
+- [Docker build context](https://github.com/docker/build-push-action#git-context) — Default Git context ignores earlier workspace changes.
+- [Docker cache mounts](https://docs.docker.com/build/ci/github-actions/cache/#cache-mounts) — The GitHub Actions backend omits mount contents by default.
+- [Go build and test caches](https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching) — `-count=1` forces fresh tests. The build cache can miss external C library changes.
