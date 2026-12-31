@@ -583,6 +583,39 @@ def window_end(created):
     return ts(end)
 
 
+def rate_span(runs):
+    """Keep quiet days in a common bounded fetch. Otherwise label the observed span."""
+    starts = [ts(r["created_at"]) for r in runs if r.get("created_at")]
+    observed = ((max(starts) - min(starts)) / 86400 if starts else 0, "first to last run")
+    windows = {r.get("fetch_window") for r in runs}
+    if len(windows) != 1 or len(starts) != len(runs):
+        return observed
+    window = windows.pop() or ""
+    start, sep, end = window.partition("..")
+    day = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    if not sep:
+        if not re.fullmatch(day, start):
+            return observed
+        end = start
+    # A date includes its entire UTC day. An explicit timestamp is an instant.
+    # Histories supplied by hand can contain stale or malformed window labels.
+    last_day = re.fullmatch(day, end)
+    try:
+        lo = parse_ts(start + "T00:00:00Z" if re.fullmatch(day, start) else start)
+        hi = parse_ts(end + "T00:00:00Z" if last_day else end)
+    except (ValueError, OverflowError):
+        return observed
+    if lo is None or hi is None or min(starts) < lo:
+        return observed
+    if last_day:
+        hi += 86400
+        if max(starts) >= hi:
+            return observed
+    elif max(starts) > hi:
+        return observed
+    return ((hi - lo) / 86400, "fetch window")
+
+
 def cmd_fetch(a):
     if a.limit < 1:
         die("--limit must be at least 1")
@@ -1213,23 +1246,38 @@ def cmd_split(a):
     # Workflows are files; only a file with no run that names its file falls back to names.
     names = {wf_key(r) for r in runs if placed_wf(r)} or {r.get("name") or "" for r in runs}
     pushes, guessed = pr_pushes(runs)
-    cross, unplaced = [], 0
+    # A branch record and a numbered one can be the same push fetched before
+    # and after closure. Count once, but don't assign a branch's timing to a
+    # particular PR or drop its workflow from an apparently complete wait.
+    branch_key = lambda r: (r.get("head_repo"), r.get("head_branch"), r["head_sha"])
+    numbered = {branch_key(r) for r in runs if r.get("event") in PR_EVENTS and r.get("head_sha")
+                and r.get("pull_requests")}
+    mixed = {branch_key(r) for r in runs if r.get("event") in PR_EVENTS and r.get("head_sha")
+             and not r.get("pull_requests")} & numbered
+    cross, unplaced, incomplete = [], 0, 0
+    ambiguous = set()
     # A run with no file beside runs with one could be another workflow, so look per commit.
     # Checks are (workflow, event) pairs, as each commit's are counted below.
     checks_ = {(wf_key(r), r.get("event")) for r in runs if r.get("event") in PR_EVENTS}
-    # A commit passes only when every run of it passed (a push run's checks show on the pull
-    # request's head commit too), in any pull request or
-    # branch it was seen under (a run fetched after its pull request closed is keyed by branch),
-    # not only each check's first: a failure a later run, or a run filed under the same check,
-    # showed still counts.
-    red = {r.get("head_sha") for r in runs if r.get("conclusion") != "success"}  # any event: a push's checks show too
+    # Include other branches, events and runs outside --workflow. Report
+    # successful checks on commits with skips separately. Mixing these into
+    # the all-passed sample would make missing work look like a speedup.
+    skipped_checks = {r.get("head_sha") for r in every if r.get("conclusion") in ("skipped", "neutral")}
+    partial = []
+    red = {r.get("head_sha") for r in every if r.get("conclusion") not in ("success", "skipped", "neutral")}
     if len(checks_) > 1 or (any(placed_wf(r) for r in runs) and not all(placed_wf(r) for r in runs)):
         for sha, rs in ((sha, rs) for by_head in pushes.values() for sha, rs in by_head.items()):
             failed = sha in red
-            rs = sorted(rs, key=lambda x: ts(x["created_at"]))
+            rs = sorted((x for x in rs if x.get("conclusion") == "success"),
+                        key=lambda x: (ts(x["created_at"]), x["id"]))
+            if not rs:
+                continue
             t0 = ts(rs[0]["created_at"])
             # A reopened PR runs again days later: keep each workflow's first run of the day.
             rs = [x for x in rs if ts(x["created_at"]) - t0 <= 86400]
+            if not failed and any(branch_key(x) in mixed for x in rs):
+                ambiguous.add(sha)
+                continue
             if any(not placed_wf(x) for x in rs):
                 unplaced += 1  # a run with no workflow file: which workflows ran is unknown
                 continue
@@ -1241,10 +1289,14 @@ def cmd_split(a):
             if len(rs) > 1 and not failed:
                 # From the push (creation), so a rerun's extra wait counts.
                 start = min(ts(x["created_at"]) for x in rs)
-                ends = [ts(j["completed_at"]) for x in rs for j in latest_jobs(x)
-                        if executed(j) and j.get("completed_at")]
-                if ends:
-                    cross.append(max(ends) - start)
+                # Every check needs a finish. Taking the maximum of only the
+                # jobs with timestamps can quietly omit the slowest workflow.
+                jobs = [[j for j in latest_jobs(x) if j.get("conclusion") != "skipped"] for x in rs]
+                if not all(jobs) or any(not executed(j) or not j.get("completed_at") for js in jobs for j in js):
+                    incomplete += 1
+                    continue
+                waits = partial if sha in skipped_checks else cross
+                waits.append(max(ts(j["completed_at"]) for js in jobs for j in js) - start)
     # Each workflow once, by its newest run's display name (a file can be renamed).
     filed = any(placed_wf(r) for r in runs)
     newest = {}
@@ -1259,22 +1311,24 @@ def cmd_split(a):
     out["wait_all_workflows_tail"] = list(tail(cross)) if cross else None
     out["wait_all_workflows_provisional"] = len(cross) < P95_FIRM
     out["wait_all_workflows_commits"] = len(cross)
+    out["wait_with_skips_commits"] = len(partial)
+    out["wait_with_skips_median"] = median(partial) if partial else None
     out["wait_all_workflows_unplaced_commits"] = unplaced
+    out["wait_all_workflows_ambiguous_commits"] = len(ambiguous)
+    out["wait_all_workflows_incomplete_commits"] = incomplete
     # Runs a day, over the span the file covers: what a saving per run is multiplied by.
-    starts = sorted(ts(r["created_at"]) for r in runs if r.get("created_at"))
-    span_days = (starts[-1] - starts[0]) / 86400.0 if len(starts) > 1 else 0.0
+    span_days, out["span_basis"] = rate_span(runs)
     out["span_days"] = round(span_days, 1)
+    out["span_seconds"] = span_days * 86400
     # Pushes a day, not runs: with several workflows in the file, one push starts several runs.
     # Pull-request runs: a pull_request or pull_request_target run's head_sha is the pull
-    # request's head commit (GitHub's GITHUB_SHA for pull_request_target is the base's, but
+    # request's head commit (GITHUB_SHA for pull_request_target is the default branch's, but
     # the run records the head).
     # Pushes a day: distinct (pull request, head commit) pairs, as each ran CI. A run keyed by its
     # branch (its pull request closed by the fetch) is the same push as a numbered run of that
     # branch and commit, so it isn't counted again; for counting only.
-    numbered = {(rs[0].get("head_repo"), rs[0].get("head_branch"), sha) for pr, by_head in pushes.items()
-                if all(isinstance(x, int) for x in pr) for sha, rs in by_head.items()}
-    counted = {pr: [sha for sha, rs in by_head.items() if all(isinstance(x, int) for x in pr)
-                    or (rs[0].get("head_repo"), rs[0].get("head_branch"), sha) not in numbered]
+    counted = {pr: [sha for sha, rs in by_head.items() if rs[0].get("pull_requests")
+                    or branch_key(rs[0]) not in numbered]
                for pr, by_head in pushes.items()}
     commits = {(pr, sha) for pr, shas in counted.items() for sha in shas}
     out["pr_commits"] = len(commits)
@@ -1471,8 +1525,8 @@ def cmd_split(a):
                                              "That is %.1f runs for each one that passed." % (len(ended) / float(passed))))
     else:
         print("runs: " + counts)
-    print("runs read: %d%s, over %.1f days%s" % (
-        len(runs), " (workflow %s)" % a.workflow if a.workflow else "", out["span_days"],
+    print("runs read: %d%s, over %.1f days (%s)%s" % (
+        len(runs), " (workflow %s)" % a.workflow if a.workflow else "", out["span_days"], out["span_basis"],
         " (no pull-request runs with a head commit)" if out["pr_commits"] == 0
         else " (under a day: no daily rate)" if out["runs_per_day"] is None
         else ", under 0.1 pushes a day" if out["runs_per_day"] == 0
@@ -1529,11 +1583,18 @@ def cmd_split(a):
                   % (len(names), len(cross), fmt(out["wait_all_workflows_median"]), label, fmt(value),
                      " (provisional: under %d commits)" % P95_FIRM if out["wait_all_workflows_provisional"] else ""))
         else:
-            print("PR wait across workflows: no %scommit has passing runs of two or more workflows here"
+            print("PR wait across workflows: no %scommit has passing runs of two or more workflows with every run passed"
                   % ("other " if unplaced else ""))
+    if partial:
+        print("Separately, %d commit(s) with skipped or neutral checks: median %s across successful checks only."
+              " Verify required checks before ranking." % (len(partial), fmt(out["wait_with_skips_median"])))
     if unplaced:
         print("PR wait across workflows: %d commit%s left out: a run with no workflow file, so which workflows"
               " ran is unknown" % (unplaced, "" if unplaced == 1 else "s"))
+    if ambiguous:
+        print("PR wait across workflows: mixed branch and PR records left out for %d commit(s)" % len(ambiguous))
+    if incomplete:
+        print("PR wait across workflows: missing job timings left out %d commit(s)" % incomplete)
     sp, share = out["slowest_path_split"], out["slowest_path_share"]
     print("slowest path%s: the chain of jobs that decided when each run ended, called"
           " workflows' jobs included, read from the jobs' times (check it against `needs:`)."
@@ -1675,8 +1736,23 @@ def on_base(r, base):
 def load_cache_state(a):
     if not a.cache_state:
         return {}
-    with open(a.cache_state, encoding="utf-8") as f:
-        return json.load(f)
+    def states(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result or not re.fullmatch(r"0|[1-9][0-9]*", key) or value not in ("hit", "miss"):
+                raise ValueError
+            result[key] = value
+        return result
+
+    try:
+        with open(a.cache_state, encoding="utf-8") as f:
+            data = json.load(f, object_pairs_hook=states)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    die('--cache-state needs a readable JSON object with unique run IDs and values "hit" or "miss".'
+        ' Omit runs with unknown state.')
 
 
 def outside_cohort(r, a, cache):
@@ -1687,7 +1763,7 @@ def outside_cohort(r, a, cache):
         return "event %s" % r.get("event")
     if not on_base(r, a.base):
         return "not on branch %s" % a.base
-    if a.cache and cache.get(str(r["id"])) != a.cache:
+    if cache is not None and a.cache and cache.get(str(r["id"])) != a.cache:
         return "cache %s" % (cache.get(str(r["id"])) or "state unknown")
     if a.label and not on_runner(r, a):
         return ("job %s not on runner %s" % (a.job, a.label) if a.job
@@ -1744,25 +1820,36 @@ def show_runner(k):
     return ",".join(k) or "no labels"
 
 
-def timed_runs(runs, a, side, excluded, keep=None):
+def timed_runs(runs, a, side, excluded, cache, keep=None):
     """The timed runs and their seconds, as (run, seconds), chosen once: the job sets, the
     runner checks over the timed runs and the timings all read this list (the failure,
     cancellation and reach checks read every finished run). With keep (--ran), only runs it
     keeps are timed. A rerun is never timed. Whole runs, and a job's end on the run's clock,
     need every job to have passed (one allowed to fail included): every job is on that
-    clock. A job's own duration (--job) needs that job to have passed; another job's
-    failure doesn't leave the run out (that would let a failure pattern choose which runs
-    are timed), and cmd_compare counts and qualifies such runs. Each run left out is named."""
-    vals = []
-    cache = load_cache_state(a)
+    clock. A job's own duration (--job) can include a green run with an allowed
+    sibling failure. Count passes excluded by failed or cancelled runs, since
+    those failures can select the apparent winner."""
+    vals, omitted = [], 0
+    counts = {"hit": 0, "miss": 0, "unknown": 0}
     for r in runs:
         why = None
         if not workflow_matches(r, a.workflow):
             continue
-        why = outside_cohort(r, a, cache)
-        if not why and r.get("conclusion") != "success":
+        # Rerunning a prerequisite can hide a passing job. Look at the
+        # first attempt that actually ran the job, which may have been
+        # skipped earlier. A failed job retried to green is not a clean pass.
+        rerun = (r.get("run_attempt") or 1) > 1
+        check_omission = a.job and not a.end and (rerun or r.get("conclusion") in FAILED + ("cancelled",))
+        if rerun and check_omission:
+            jobs = r.get("jobs", [])
+            first = min((j.get("run_attempt", 1) for j in jobs if j.get("name") == a.job and executed(j)),
+                        default=1)
+            r = dict(r, run_attempt=first, jobs=[j for j in jobs if j.get("run_attempt", 1) == first])
+        # Count known and unknown states only after all other timing filters.
+        why = outside_cohort(r, a, None)
+        if not why and not check_omission and r.get("conclusion") != "success":
             why = "conclusion %s" % r.get("conclusion")
-        if not why and (r.get("run_attempt") or 1) > 1:
+        if not why and rerun and not check_omission:
             why = "rerun"
         if not why and (not a.job or a.end) and run_failed(r):
             why = "a job in the run failed"
@@ -1803,11 +1890,23 @@ def timed_runs(runs, a, side, excluded, keep=None):
                     d = run_wall(r)
         if not why and d is not None and d <= 0:
             why = "zero duration"
+        if a.cache and not why and d is not None:
+            # The map is per run. A retry can hit a cache the first
+            # attempt populated, so its label cannot rule out an omission.
+            state = "unknown" if rerun else cache.get(str(r["id"]), "unknown")
+            if not check_omission:
+                counts[state] += 1
+            if state != a.cache and not (check_omission and state == "unknown"):
+                why = "cache %s" % state
+        if check_omission and not why and d is not None:
+            omitted += 1
+            why = ("job passed on attempt %d of a rerun workflow" % first if rerun
+                   else "job passed but run ended in %s" % r["conclusion"])
         if why or d is None:
             excluded.append((side, r.get("id"), why or "no timing"))
             continue
         vals.append((r, d, j if a.job else None))
-    return vals
+    return vals, omitted, counts
 
 
 def failed_before(r, job):
@@ -1910,7 +2009,9 @@ def cmd_compare(a):
     excluded = []
     # The timed runs, chosen once: the job sets, the runner checks over the timed runs and
     # the timings read this; the failure, cancellation and reach checks read every run.
-    tb, ta = timed_runs(rb, a, "before", excluded, ran_job), timed_runs(ra, a, "after", excluded, ran_job)
+    cache = load_cache_state(a)
+    tb, omitted_b, cache_b = timed_runs(rb, a, "before", excluded, cache, ran_job)
+    ta, omitted_a, cache_a = timed_runs(ra, a, "after", excluded, cache, ran_job)
     cb, ca = [x[0] for x in tb], [x[0] for x in ta]
     before, after = [x[1] for x in tb], [x[1] for x in ta]
     if a.ran and not any(asked_ran(r) for r in rb + ra if workflow_matches(r, a.workflow)):
@@ -1919,7 +2020,6 @@ def cmd_compare(a):
     # outcome. The runner, job and cache filters choose only which runs are timed.
     in_workflow = lambda r: workflow_matches(r, a.workflow) and target(r)
     finished = lambda rs: [r for r in rs if in_workflow(r) and r.get("conclusion") not in DID_NOT_RUN]
-    cache = load_cache_state(a)
     # The selection the label and routing checks read: every run of the workflow, event and
     # base, any outcome, and with --ran the runs where that job asked for a runner in some
     # attempt (the routing count: where it got one). Not by cache state: a runner seen only on
@@ -2062,7 +2162,7 @@ def cmd_compare(a):
             " one set a side) gives a descriptive reading only"
             % (" that ran %s" % a.ran if a.ran else "", "of a job's end on the run's clock" if a.end
                else "over the whole runs", len(mcb), len(mca), show))
-    graph_changed = (not a.job or a.end) and len(mb_) == 1 and len(ma_) == 1 and mb_[0][0] != ma_[0][0]
+    graph_changed = len(mb_) == 1 and len(ma_) == 1 and mb_[0][0] != ma_[0][0]
 
     # The failure check and the cost read every run of the workflow and event: the
     # runner, job and cache filters choose only which runs are timed, so none of them can
@@ -2186,18 +2286,16 @@ def cmd_compare(a):
         # Cancelled runs cost minutes too, and avoiding them is often the saving.
         return [run_minutes(r) for r in rs if r.get("conclusion") not in DID_NOT_RUN]
 
-    def per_day(rs, m):
-        rs = [r for r in rs if in_workflow(r)]
-        days = [ts(r["created_at"]) for r in rs if r.get("created_at")]
-        span = (max(days) - min(days)) / 86400.0 if len(days) > 1 else 0
-        return round(sum(m) / span) if span >= 1 else None
     mb, ma = minutes(rb), minutes(ra)
     res["runner_minutes_median_before"], res["runner_minutes_median_after"] = median(mb), median(ma)
     exact = lambda rs: [run_minutes(r, True) for r in rs if in_workflow(r)
                         and r.get("conclusion") not in DID_NOT_RUN]
     res["runner_minutes_exact_median_before"] = median(exact(rb))
     res["runner_minutes_exact_median_after"] = median(exact(ra))
-    res["runner_minutes_a_day_before"], res["runner_minutes_a_day_after"] = per_day(rb, mb), per_day(ra, ma)
+    for side, runs, minutes_ in (("before", rb, mb), ("after", ra, ma)):
+        span, basis = rate_span([r for r in runs if in_workflow(r)])
+        res["span_basis_" + side] = basis
+        res["runner_minutes_a_day_" + side] = sum(minutes_) / span if span >= 1 else None
     rate = lambda f: f[0] / float(f[1]) if f[1] else 0.0
     if len(before) == len(after):
         runs, sides = "%d runs a side" % len(before), "%d a side" % len(before)
@@ -2293,9 +2391,9 @@ def cmd_compare(a):
                                x["missed_before"][1] - x["missed_before"][0], x["missed_before"][1])))
     speed = res["verdict_code"].startswith(("faster", "mixed"))
     if a.job and not a.end:
-        # A job's own duration is timed whatever other jobs did, so a failure pattern can't
-        # choose which runs are timed; but the failure check counts those runs as failed, and
-        # a job that failed before the timed one started could have been its input.
+        # A green run can still contain an allowed failure. An earlier job
+        # that failed could have been the timed job's input.
+        res["omitted_passing_jobs"] = [omitted_b, omitted_a]
         had = lambda tr, f: [sum(1 for r, _, j in tr if f(r, j)), len(tr)]
         res["timed_with_failed_job"] = [had(tb, lambda r, j: run_failed(r)), had(ta, lambda r, j: run_failed(r))]
         res["timed_after_failed_job"] = [had(tb, lambda r, j: failed_before(r, j)),
@@ -2367,18 +2465,28 @@ def cmd_compare(a):
     def steps_of(r, j):
         return tuple(sorted((x.get("name") or "", tuple(ran_steps(x))) for x in timed_jobs(r, j)))
 
+    # A green run may still report a failed test or a pass after a retry.
+    # Check every timed report, including runs outside any spot-checked pair.
+    flagged = set()
+    extra_totals = set()
+
     def tests_of(r, j):
         folder = os.path.join(a.tests, str(r["id"]))
         if not os.path.isdir(folder) or not any(junit_files(folder)):
             die("--tests: no JUnit report in %s for timed run %s; every timed run needs its own, or leave"
                 " --tests out" % (folder, r["id"]))
-        found, _, _ = junit_results(folder)
+        found, errors, _, extra = junit_results(folder)
+        if extra:
+            extra_totals.add(r["id"])
+        if errors or any("failed" in outs or "errored" in outs for outs in found.values()):
+            flagged.add(r["id"])
         ran = tuple(sorted((t, n) for t, n in ((t, sum(1 for o in outs if o in ("passed", "failed")))
                                                for t, outs in found.items()) if n))
         if not ran:
             # Only skipped tests (or none): nothing says which tests did the work.
             die("--tests: the JUnit reports in %s ran no test for timed run %s" % (folder, r["id"]))
-        return ran
+        # Changes in unlisted totals also change the evidence of work.
+        return ran, tuple(sorted(extra.items()))
     inner = [("steps", steps_of)] + ([("tests", tests_of)] if a.tests else [])
     # Each side's sets, read once (a test report is parsed once per timed run).
     sets = {k: ({f(r, j) for r, _, j in tb}, {f(r, j) for r, _, j in ta}) for k, f in inner} if comparable else {}
@@ -2388,7 +2496,7 @@ def cmd_compare(a):
     # for steps, only where the jobs were the same (_jobs_changed already says they weren't).
     within = [k for k, (b, a_) in sets.items() if len(b) > 1 or len(a_) > 1]
     across = [k for k, (b, a_) in sets.items()
-              if k not in within and len(b | a_) > 1 and not (k == "steps" and graph_changed)]
+              if k not in within and len(b | a_) > 1 and not (k == "steps" and graph_changed and not own_only)]
     where = "job %s" % a.job if own_only else "their jobs"
     if (within or across) and res["verdict_code"] not in ("not_enough_runs", "not_valid"):
         res["verdict_code"] += "_work_differs"
@@ -2426,6 +2534,29 @@ def cmd_compare(a):
                               "a job's end on the run's clock moves with which runs reached it, their queue order"
                               " and their runners") if a.end else (
                               "the runs where %s ran can change with the change itself (a path filter, a matrix)" % a.ran)))
+    cautions = []
+    if omitted_b or omitted_a:
+        cautions.append("The job passed in failed, cancelled or rerun workflows left out (%d before, %d after)."
+                        " Even equal rates can leave only fast jobs on one side and slow jobs on the other."
+                        % (omitted_b, omitted_a))
+    if a.cache:
+        res["cache_counts"] = {"before": cache_b, "after": cache_a}
+        if cache_b["unknown"] or cache_a["unknown"]:
+            cautions.append("Cache state unknown for otherwise eligible runs (%d before, %d after)."
+                            " The difference may come from which runs could be classified."
+                            % (cache_b["unknown"], cache_a["unknown"]))
+    if extra_totals:
+        res["junit_extra_count_runs"] = sorted(extra_totals)
+    if flagged:
+        res["junit_flagged_runs"] = sorted(flagged)
+        cautions.append("JUnit reports show failures, errors or retries in timed runs %s."
+                        " Review those outcomes before claiming a speedup." % ", ".join(map(str, sorted(flagged))))
+    if cautions and res["verdict_code"] not in ("not_enough_runs", "not_valid"):
+        if not (a.ran or a.end):
+            res["reading"], res["reading_code"] = res["verdict"], res["verdict_code"]
+            res["verdict_code"] = "selected_runs_descriptive"
+            res["verdict"] = "descriptive only for successful runs (%s)" % res["reading"]
+        res["verdict"] += ". " + " ".join(cautions)
     hidden = res["verdict_code"] == "not_enough_runs"
     if hidden:
         # No timings until there are enough runs, so a longer window is chosen without
@@ -2440,6 +2571,9 @@ def cmd_compare(a):
         print(json.dumps(res, indent=2))
         return
     print("measure: " + what + (" | cache: %s" % a.cache if a.cache else ""))
+    if a.cache:
+        for side, n in res["cache_counts"].items():
+            print("cache evidence %s: %d hit, %d miss, %d unknown" % (side, n["hit"], n["miss"], n["unknown"]))
     if graph_changed:
         print("the sides ran different jobs: before, every timed run ran %s; after, %s"
               % (", ".join(mb_[0][0]), ", ".join(ma_[0][0])))
@@ -2496,13 +2630,19 @@ def cmd_compare(a):
               " %g after rounded up per job, as GitHub bills its hosted runners; %.1f before, %.1f after unrounded"
               % (median(mb), median(ma), res["runner_minutes_exact_median_before"],
                  res["runner_minutes_exact_median_after"]))
-        if res["runner_minutes_a_day_before"] and res["runner_minutes_a_day_after"]:
-            print("runner-minutes a day: %d before, %d after (also moves with how many runs a day there are)"
-                  % (res["runner_minutes_a_day_before"], res["runner_minutes_a_day_after"]))
+        if res["runner_minutes_a_day_before"] is not None and res["runner_minutes_a_day_after"] is not None:
+            if res["span_basis_before"] != res["span_basis_after"]:
+                print("Daily rates use different spans. Fetch complete windows on both sides before comparing costs.")
+            print("runner-minutes a day: %.6g before (%s), %.6g after (%s). This also moves with run volume."
+                  % (res["runner_minutes_a_day_before"], res["span_basis_before"],
+                     res["runner_minutes_a_day_after"], res["span_basis_after"]))
     if "shift_interval_95" in res:
         lo, hi = res["shift_interval_95"]
         print("change, Hodges-Lehmann estimate %s; exact 95%% interval (Mann-Whitney): %s to %s"
               % (fmt(res["shift_estimate"]), fmt(lo), fmt(hi)))
+    if extra_totals:
+        print("JUnit totals exceed the named cases in %d timed runs. Verify subtests and teardown outcomes separately."
+              % len(extra_totals))
     print("verdict: " + res["verdict"])
     if excluded:
         print("left out (%d):" % len(excluded))
@@ -2535,7 +2675,7 @@ def local(tag):
 # hyphens, can separate markers; leave the trailing separator for the next one.
 SHARD = re.compile(r"((?:^|[\W_])(?:shard|part|chunk|split|slice|group|batch|worker|index|node-index)[-_ ]?)"
                    r"\d+(?:[-_ ]?of[-_ ]?\d+)?(?=$|[\W_])", re.I)
-NOT_RUN = {"notrun", "skipped", "suppressed", "disabled", "ignored", "pending"}
+NOT_RUN = {"notrun", "notexecuted", "skipped", "suppressed", "disabled", "ignored", "pending"}
 FAILED_TAGS = {"failure", "error", "flakyFailure", "flakyError", "rerunFailure", "rerunError"}
 FAILED_WORDS = {"failed", "failure", "fail", "error", "errored", "broken"}
 # Final outcomes only: <flakyFailure> and the like are retry history of a test that passed in
@@ -2564,7 +2704,7 @@ def case_outcome(tc):
         return "failed"
     if status in ERROR_WORDS or result in ERROR_WORDS:
         return "errored"
-    if status in NOT_RUN or result in NOT_RUN:
+    if any(re.sub(r"[ _-]+", "", word) in NOT_RUN for word in (status, result)):
         return "skipped"
     return "passed"
 
@@ -2579,21 +2719,25 @@ def junit_results(path):
     to windows, or py39 to py312, shows as moved, while re-sharding changes
     nothing. Copies are compared as counts, never by the order they were read.
     An error or failure recorded on a suite rather than a case counts as a
-    failure of that suite."""
-    res, errs, executed = {}, {}, [0]
+    failure of that suite. Keep extra declared counts separate from failures
+    and the named cases that actually ran."""
+    res, errs, executed, extra = {}, {}, [0], {}
 
     def add(fields, out):
         res.setdefault(json.dumps(fields), []).append(out)
 
     def container(e):
         # An unnamed group and one literally called "testsuites" can share a file.
-        return [local(e.tag), e.get("name") or "", e.get("file") or ""]
+        return [local(e.tag), e.get("name") or "", e.get("file") or "", e.get("package") or ""]
+
+    def named(e):
+        return e.get("name") or e.get("file") or e.get("package")
 
     def suite_names(chain, file_):
         # Keep the usual short name when the case already names the suite's
         # file. A different file higher up can identify a separate project.
-        return [name if tag == "testsuite" and (not f or f == file_) else [tag, name, f]
-                for tag, name, f in chain]
+        return [name if tag == "testsuite" and not package and (not f or f == file_) else [tag, name, f, package]
+                for tag, name, f, package in chain]
 
     def add_error(where, suites, file_, kind, element):
         # Use the message, else the whole text (a traceback can end with a note). Blank
@@ -2610,13 +2754,15 @@ def junit_results(path):
         except ET.ParseError:
             die("not JUnit XML: %s" % f)
         if local(root.tag) not in ("testsuite", "testsuites"):
-            continue  # XML that isn't JUnit (coverage.xml, say) is not a test report
+            print("Skipping non-JUnit XML. Only JUnit reports are compared.", file=sys.stderr)
+            continue
         where = os.path.relpath(f, path) if os.path.isdir(path) else ""
         where = SHARD.sub(lambda m: m.group(1) + "#", re.sub(r"\.xml$", "", where))
         cases = 0
         parent = {c: p for p in root.iter() for c in p}
-        suites = [e for e in root.iter() if local(e.tag) == "testsuite"] or [root]
-        for suite in suites:
+        # Node's JUnit reporter can put top-level cases beside named suites.
+        containers = [x for x in root.iter() if local(x.tag) in ("testsuite", "testsuites")]
+        for suite in containers:
           # The suite's whole nesting, outermost first, and the nearest file a suite names.
           chain, suite_file, e = [], "", suite
           while e is not None:
@@ -2624,7 +2770,7 @@ def junit_results(path):
               if tag == "testsuite":
                   chain.append(container(e))
                   suite_file = suite_file or e.get("file") or ""
-              elif tag == "testsuites" and (e.get("name") or e.get("file")):
+              elif tag == "testsuites" and named(e):
                   # A merged report can group projects here. Keep the group distinct from
                   # a suite of the same name, but ignore an anonymous wrapper.
                   chain.append(container(e))
@@ -2635,7 +2781,7 @@ def junit_results(path):
           # by kind and message, so one replacing another of the same type (a cleanup error for
           # a collection error) shows; numbers in the message (times, ids) are blanked.
           for c in suite:
-              if local(c.tag) in FAILED_TAGS:
+              if local(suite.tag) == "testsuite" and local(c.tag) in FAILED_TAGS:
                   add_error(where, suite_path, suite_file, local(c.tag), c)
           for tc in [c for c in suite if local(c.tag) == "testcase"]:
             cases += 1
@@ -2652,6 +2798,8 @@ def junit_results(path):
             if out in ("passed", "failed"):
                 executed[0] += 1
             add(case, out)
+        if cases != sum(local(c.tag) == "testcase" for c in root.iter()):
+            die("unsupported testcase nesting in %s. The comparison is unverified" % f)
         if not cases:
             die("no test cases in %s; is it a JUnit report?" % f)
         # Every container's declared totals, the root and nested <testsuites> included. Per
@@ -2663,21 +2811,23 @@ def junit_results(path):
             v = (e.get(k) or "").strip()
             if not v:
                 return 0
-            if not v.isdigit():
-                die("%s: unreadable %s=%r; the comparison is unverified" % (f, k, e.get(k)))
-            return int(v)
+            if re.fullmatch(r"[0-9]+", v):
+                try:
+                    return int(v)
+                except ValueError:
+                    pass
+            die("%s: unreadable %s count. The comparison is unverified" % (f, k))
 
-        containers = [x for x in root.iter() if local(x.tag) in ("testsuite", "testsuites")]
         for e in containers:
             # The container's whole ancestry, each with the file it names: same-name suites
             # under parents that name different files are different containers.
             # Anonymous wrappers are transparent to named descendants. Their own
             # totals and errors still belong to a particular level in the report.
-            anonymous = local(e.tag) == "testsuites" and not (e.get("name") or e.get("file"))
+            anonymous = local(e.tag) == "testsuites" and not named(e)
             chain, x = [], e
             while x is not None:
                 tag = local(x.tag)
-                if tag == "testsuite" or (tag == "testsuites" and (anonymous or x.get("name") or x.get("file"))):
+                if tag == "testsuite" or (tag == "testsuites" and (anonymous or named(x))):
                     chain.append(container(x))
                 x = parent.get(x)
             path_ = chain[::-1]
@@ -2692,6 +2842,13 @@ def junit_results(path):
             # A case explains one outcome. A skip attribute cannot also explain a
             # declared skip when a failure or error element took precedence.
             outcomes = [case_outcome(c) for c in cases_in]
+            # pytest can count a passing test and its teardown error twice.
+            # Keep remaining excess (e.g. unnamed subtests) by container
+            # so a change in one package cannot cancel one in another.
+            excess = count(e, "tests") - len(cases_in) - outcomes.count("errored")
+            if excess > 0:
+                key = json.dumps([where, path_, efile])
+                extra[key] = extra.get(key, 0) + excess
             for kind, attr in (("error", "errors"), ("failure", "failures")):
                 declared = count(e, attr)
                 explained = (outcomes.count({"error": "errored", "failure": "failed"}[kind])
@@ -2705,14 +2862,14 @@ def junit_results(path):
             if count(e, "skipped") + count(e, "disabled") > marked:
                 die("%s declares %d skipped but marks only %d cases skipped, so which ran can't be told;"
                     " the comparison is unverified" % (f, count(e, "skipped") + count(e, "disabled"), marked))
-    return res, errs, executed[0]
+    return res, errs, executed[0], extra
 
 
 def show_test(t):
     parts = json.loads(t)
     where, suites = parts[0], parts[1]
-    def label(tag, name, file_):
-        return (name or tag) + (" [%s]" % file_ if file_ else "")
+    def label(tag, name, file_, package):
+        return (package + "." if package else "") + (name or tag) + (" [%s]" % file_ if file_ else "")
     suites = [x if isinstance(x, str) else label(*x) for x in suites]
     return "::".join(x for x in [where, "/".join(suites)] + parts[2:] if x)
 
@@ -2753,7 +2910,7 @@ def checkout_moved(before, after):
 
 
 def cmd_tests(a):
-    (b, eb, xb), (c, ec, xc) = junit_results(a.before), junit_results(a.after)
+    (b, eb, xb, extra_b), (c, ec, xc, extra_c) = junit_results(a.before), junit_results(a.after)
     if not b or not c:
         die("no test cases found in %s" % (a.before if not b else a.after))
     # A test ran when it passed or an assertion failed; an error alone doesn't show it ran.
@@ -2779,6 +2936,9 @@ def cmd_tests(a):
             new_fail.append((t, failed(oc) - failed(ob)))
     suite_errors = [(s, ec[s] - eb.get(s, 0)) for s in sorted(ec) if ec[s] > eb.get(s, 0)]
     ok = not stopped and not new_fail and not suite_errors
+    if ok and extra_b != extra_c:
+        die("JUnit totals exceed the listed cases by different amounts. Check subtests and teardown errors."
+            " The comparison is unverified")
     label = lambda t, k, n: show_test(t) + ("" if n <= 1 else " (%d of %d copies)" % (k, n))
     res = {"ran_before": sum(ran(v) for v in b.values()), "ran_after": sum(ran(v) for v in c.values()),
            "stopped_running": [label(t, k, n) for t, k, n in stopped],
@@ -2787,6 +2947,9 @@ def cmd_tests(a):
            "new_suite_errors": [show_test(s) + (" (%d)" % k if k > 1 else "") for s, k in suite_errors],
            "verdict": "tests kept" if ok else "FAIL: tests lost or newly failing", "notes": []}
     # What the ids can't tell, said where it could change the reading.
+    if extra_b or extra_c:
+        res["notes"].append("JUnit totals exceed the listed cases. Only named cases can be verified."
+                            " Check subtests and teardown outcomes separately.")
     if any(len(k) == 6 and k[3].removeprefix("(on the report) ") in FAILED_TAGS for k in map(json.loads, ec)):
         res["notes"].append(
             "suite errors are matched by kind and by message with its numbers blanked: two that differ only in a"
@@ -2887,7 +3050,11 @@ def failed_tests(folder, workflow, identities, short=False):
                 continue
             found = True
             where = leg(path)
-            res, errs, _ = junit_results(path)
+            res, errs, _, _ = junit_results(path)
+            # An unexplained failure might be the very case that appears
+            # to pass. Keep explicit failures, but don't use passes as evidence.
+            ambiguous = any(len(parts) == 4 and parts[-1].endswith(" no case explains)")
+                            for parts in map(json.loads, errs))
             att = attempts.setdefault(attempt_of(path), (set(), set())) if attempt_of(path) is not None else None
             def name(fields):
                 # Even full names can collide: a group and a suite both print as api/unit.
@@ -2908,7 +3075,7 @@ def failed_tests(folder, workflow, identities, short=False):
                     failed.add(key)
                     if att:
                         att[0].add(key)
-                elif "passed" in outs:
+                elif "passed" in outs and not ambiguous:
                     passed.add(key)
                     if att:
                         att[1].add(key)
@@ -3120,6 +3287,9 @@ def cmd_flaky(a):
 # actions/cache form, "Cache hit occurred on the primary key K, not saving cache.", or
 # setup-java's, which names its cache: "on the maven-wrapper primary key".
 CACHE_OUTCOMES = [
+    (re.compile(r"^\s*lookup only - skipping download\s*$", re.I), "lookup: only"),
+    (re.compile(r"^\s*cache found and can be restored from key\b", re.I), "lookup: found"),
+    (re.compile(r"^\s*(?:##\[(?:warning|error)\]\s*)?failed to restore:", re.I), "restore: failed"),
     (re.compile(r"^\s*key:\s+\S", re.I), "requested"),
     # setup-java names its cache first: "maven-wrapper cache restored from key", and
     # pnpm/action-setup says "Lockfile verification cache restored from key". setup-uv says
@@ -3133,7 +3303,8 @@ CACHE_OUTCOMES = [
     (re.compile(r"^\s*cache hit occurred on (?:[^,]*? )?primary key [^,]*, not saving cache\.?\s*$", re.I),
      "save: skipped (exact hit)"),
     (re.compile(r"^\s*cache saved\b", re.I), "save: saved"),
-    (re.compile(r"^\s*(failed to save|unable to reserve cache)\b", re.I), "save: failed"),
+    (re.compile(r"^\s*(?:##\[(?:warning|error)\]\s*)?(?:failed to save:|unable to reserve cache\b)", re.I),
+     "save: failed"),
     (re.compile(r"^\s*cache hit occurred\b.*not saving cache", re.I), "save: skipped, reason unknown"),
 ]
 # A key ends at a comma or the line's end (actions/cache refuses commas in keys); it may hold spaces.
@@ -3167,7 +3338,7 @@ def cmd_cachelog(a):
         text = re.sub(r"^\S+Z\s", "", line)
         for rx, label in CACHE_OUTCOMES:
             if rx.search(text):
-                k = KEY.search(text)
+                k = None if label.endswith(": failed") else KEY.search(text)
                 # A short hash names the key without printing it.
                 # A hint only: actions/cache compares keys ignoring case and normalisation, which
                 # lower() after NFC approximates but doesn't match in every script.

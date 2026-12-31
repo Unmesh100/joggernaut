@@ -35,3 +35,18 @@ marked "GitHub docs" or "Go's docs" in `SKILL.md` rests on one of these.
 - [GitHub blog: partial and shallow clones](https://github.blog/open-source/git/get-up-to-speed-with-partial-clone-and-shallow-clone/): a blobless clone (`--filter=blob:none`) downloads all commits and trees, and blobs only as they are checked out.
 - [GitHub Docs: workflow cancellation](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation): on cancel, "the server re-evaluates `if` conditions for all currently running jobs … the condition `if: always()` would evaluate to true and the job continues to run."
 - [GitHub Docs: troubleshooting required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks): "Successful check statuses are success, skipped, and neutral"; "Required checks must pass on the latest commit SHA."
+
+## Sources checked on 30 Dec 2026
+
+These are the authors' results. We did not reproduce them.
+
+| Source | What it reports | Grade |
+|---|---|---|
+| [Composio engineering](https://composio.dev/blog/cpumaxxing-our-ci-runners) | Starting installs alongside database setup cut typical PR time from about seven minutes to four and a half. The implementation changed later. Run count unstated. | A |
+
+### How to check the result
+
+- [GitHub background steps and waits](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground) — A wait synchronizes background work, including its result and outputs.
+- [GitHub needs context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context) — Only directly declared dependencies appear in `needs`.
+- [GitHub job outputs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs) — Execution order is unspecified. Reusing output names can overwrite values.
+- [GitHub reusable workflow outputs](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-outputs-from-a-reusable-workflow) — A matrix call can expose the value from just one successful leg.

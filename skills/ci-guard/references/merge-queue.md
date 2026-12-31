@@ -25,6 +25,10 @@ stay in chat.
    job and trigger. Read the target branch's version and identify any
    proposed changes separately. Flag ambiguous names. For external
    checks, verify how the provider reports on the group revision.
+   Check both commit statuses and check runs for a required name.
+   Require the expected app where one is specified. A green PR head
+   can't establish that the same result reached the group's SHA.
+   Use the group's own results, even if it contains only one PR.
 3. Follow reusable workflows from the caller. The caller needs
    [`merge_group`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group)
    with `checks_requested` (the default). A `pull_request` trigger alone
@@ -34,6 +38,9 @@ stay in chat.
 4. Trace the full suite through the final gate. Where group runs exist,
    check the actual revision, check results and test names using
    [the test comparison](measuring.md). A skipped job can report success.
+   On a matrix, compare expected combinations with actual results.
+   Check that the gate sees every required leg, including failures and
+   skips. A shared output can describe just one leg.
    Distinguish observed coverage from a static review. Report any
    blocker even if other evidence is missing. For each, name the next
    verification. A static review alone can't establish readiness.

@@ -1,7 +1,7 @@
 # Evidence for ci-guard
 
-Public posts this skill relies on, each re-read at its link on 23 Nov 2026. Numbers are as
-the source states them; we did not reproduce them.
+We checked the first table on 23 Nov 2026. Later additions carry their
+own dates. The figures come from the authors who reported them.
 
 Grades: **A** measured, first person, named repository or company; **B**
 measured, first person, unnamed; **C** vendor or company figures without a
@@ -43,3 +43,12 @@ marked "GitHub docs" or "Go's docs" in `SKILL.md` rests on one of these.
 - [typescript-go README](https://github.com/microsoft/typescript-go): "Incremental build | done" and "Build mode / project references | done"; "For TypeScript 7.0 RC and later, the command name is `tsc`."
 - [Bash CHANGES, bash-4.4-rc2](https://git.savannah.gnu.org/cgit/bash.git/tree/CHANGES): "Using ${a[@]} or ${a[*]} with an array without any assigned elements when the nounset option is enabled no longer throws an unbound variable error." Earlier versions, macOS's bash 3.2 among them, throw it.
 - [Claude Code docs: environment variables](https://code.claude.com/docs/en/env-vars): `BASH_DEFAULT_TIMEOUT_MS`, "Default timeout for a foreground Bash or PowerShell tool command ... (default: 120000, or 2 minutes)".
+
+## Sources checked on 30 Dec 2026
+
+### How to check the result
+
+- [GitHub required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) — Check the test merge or head as applicable. Both a check and a commit status must pass when they share a required name.
+- [GitHub branch protection](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) — A repository can require results from a specific app.
+- [GitHub job outputs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs) — Execution order is unspecified. Reusing output names can overwrite values.
+- [GitHub reusable workflow outputs](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-outputs-from-a-reusable-workflow) — A matrix call can expose the value from just one successful leg.

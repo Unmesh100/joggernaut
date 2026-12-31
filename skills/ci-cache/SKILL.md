@@ -4,7 +4,7 @@ description: Use when GitHub Actions reinstalls dependencies on every pull reque
 license: MIT
 compatibility: Needs Python 3.9+ and the GitHub CLI (gh), authenticated. Reads GitHub Actions runs.
 metadata:
-  version: "0.1.0"
+  version: "0.4.0"
   homepage: https://github.com/usejog/joggernaut
 ---
 
@@ -60,25 +60,36 @@ in `references/measuring.md`.
 2. **Hit rate per key.** For a sample of runs on pull requests and on the
    default branch (about 20 of each, a default), read the cache lines of each job's
    log (the script downloads the log and prints only those lines). Report
-   each key's hits over the runs that asked for that key, in that scope; if
-   none of 20 such tries hits, its hit rate is under 14% with 95%
-   confidence, since 0.86^20 is under 5%, treating the tries as independent
-   at one rate; with fewer tries, give the counts:
+   each key's confirmed restores and misses in that scope. Give probes,
+   failed transfers and unknowns separate counts. Only apply the 95%
+   upper bound of 14% to zero hits in 20 complete, independent attempts
+   at one rate (0.86^20 is under 5%). If outcomes are missing or attempts
+   share a cause such as a service outage, give counts alone.
 
    ```sh
    python3 scripts/measure.py cachelog --repo OWNER/NAME --job JOB_ID
    ```
 
+   First identify the action, version and inputs. `lookup-only: true`
+   checks for an entry without downloading it. A probe can say exact hit
+   and skip saving. `lookup: only` and `lookup: found` describe probes.
+   Exclude them from the restore rate. A `restore: failed` followed by
+   `restore: miss` for the same request is one failed transfer. Keep
+   that time in setup. `save: failed` concerns the upload. If the labels
+   cannot be linked to the same step, record the outcome as unknown.
+
    It prints one fixed label per cache line, with a short hash (8 hex
    digits) that names the key without printing it. Some setup actions don't
    print their key; then the outcome is unknown unless the step's
    `cache-hit` output shows it (its meaning differs by action: setup-node sets it for any restore, setup-python only for an exact key; else record "restored, match unknown"). Keys are hashed after Unicode normalisation, in lower case, close to how actions/cache compares them but not identical in every script (final ς and σ, for example). `save: skipped, reason unknown` means a skipped save without the exact-hit message. `requested key#…` is the key the step asked for.
-   `save: skipped (exact hit)` (the action's own exact-hit message) is an exact hit. A `restore: hit` with the requested key's hash suggests an exact hit, and with another hash suggests a partial match (a prefix of the key, or `restore-keys`; GitHub docs); the hashes are hints, so where no exact-hit message or `cache-hit` output settles it, record the match as unknown. Where a job has
+   For a confirmed restore, `save: skipped (exact hit)` records an exact match. A `restore: hit` with the requested key's hash suggests an exact hit, and with another hash suggests a partial match (a prefix of the key, or `restore-keys`; GitHub docs); the hashes are hints, so where no exact-hit message or `cache-hit` output settles it, record the match as unknown. Where a job has
    several cache steps and the lines can't be paired, record the outcome as
-   unknown. Record, per key: exact hit, partial hit, miss or unknown, and
-   whether the run saved a cache. List the caches that exist with
-   `gh api repos/OWNER/NAME/actions/caches --paginate` (key, ref, size, last
-   used).
+   unknown. Record the outcome per key and whether the run saved a cache. List the caches that exist with
+   `gh api repos/OWNER/NAME/actions/caches --paginate`. Compare ref,
+   key, version, size and last use privately. A different path list or
+   compression tool can change the version even with an identical key.
+   Check that checkout preceded `hashFiles` and that its pattern matched
+   the intended lockfiles. No matches produce an empty string.
 3. **Check each of these silent misses**; the logs, not this order, say
    which applies. First, if a job installs or compiles for minutes with no
    cache at all (check the setup actions' own `cache` inputs and the runner
@@ -92,6 +103,20 @@ in `references/measuring.md`.
    what a person needs to decide whether uv should replace pip. For a
    Gradle, Maven or Android build, `references/jvm.md` gives the cache
    each tool expects.
+
+   **Follow the files to the consumer.** Compare the restored directory
+   with the path the tool actually reads, after working-directory
+   changes, environment overrides and tool config. At Dictus Desktop an
+   exact match still left 519 crates to compile on Windows x64. Pointing
+   the cache at the actual build directory left five in each of three
+   warm trials. Verify work avoided as well as the restore label.
+
+   **Check who can read the cache.** A fork PR can read its base
+   branch's caches. Keep credentials and restricted dependencies out.
+   Never archive all of `$CARGO_HOME`. For shareable Cargo downloads
+   consider `registry/index`, `registry/cache` and `git/db` without
+   credentials, extracted sources or checkouts.
+
    1. **Nothing is saved on the default branch.** A pull request's run can
       restore caches from its own branch, the default branch and its base
       branch, but saves only to its own merge ref (GitHub docs), so if no run
@@ -147,6 +172,10 @@ in `references/measuring.md`.
       any install or link that still runs, save) on exact hits, partial
       hits and misses, each weighted by how often it happens, against a
       filtered or offline install alone. Keep whichever is faster.
+      If a restore feeds straight into `npm ci`, that command removes
+      existing `node_modules`. Keep the clean install and its checks.
+      Time dropping the redundant archive. Check whether setup-node
+      already caches npm downloads before adding another restore.
    6. **The build tool's own cache restores, but a cacheable task still
       runs.** Gradle's build cache, Bazel's disk or remote cache,
       Turborepo and Nx key each task on a hash of its inputs, so a restore
@@ -195,8 +224,12 @@ in `references/measuring.md`.
    helper flags the package whose tests import it. If a package has such
    tests, run that package
    with `-count=1` on the gate, keeping the command's other package
-   arguments, and name it in the pull request. Add `-count=1` nowhere else:
-   for other tests it reruns unchanged work without catching anything more.
+   arguments, and name it in the pull request. Keep result caching for
+   sound inputs on the gate. A flake reproduction always needs a fresh
+   execution. Separately, Go's build cache can miss changes to external
+   C libraries used through cgo. After a native library change, compare
+   against a fresh `GOCACHE` and fresh test execution. Include the
+   native dependency identity in the build cache boundary.
    The same holds for any tool whose task cache is keyed on all of
    a task's inputs; check its docs. What breaks a check is a cache whose key
    misses inputs: tests skipped on a hit keyed on a branch or a lockfile

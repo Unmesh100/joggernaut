@@ -4,17 +4,20 @@ description: Use when someone asks "why is CI slow?", "diagnose my CI", "where d
 license: MIT
 compatibility: Needs Python 3.9+ and the GitHub CLI (gh), authenticated. Reads GitHub Actions runs.
 metadata:
-  version: "0.1.0"
+  version: "0.4.0"
   homepage: https://github.com/usejog/joggernaut
 ---
 
 # ci-diagnose: where CI time goes
 
-Start here. It reads up to 150 recent pull-request runs per workflow (a default), says where the time
-goes, and ranks what to fix first by the minutes of wait each cause costs a
-day, observed on the repository's own runs or bounded by a ceiling. It is read-only: it
-changes no tracked file (its notes go in `.joggernaut/`, kept out of
-commits), pushes nothing, and triggers no run.
+Start here. Find the check that kept each pull request waiting. Show how
+much sooner the last required check could have finished, what evidence
+supports that estimate and which change to try first. If the question is
+cost, rank by what the runner provider bills.
+
+Read up to 150 recent pull-request runs per workflow by default. Keep
+notes in `.joggernaut/`, outside commits. Change no tracked file, push
+nothing and trigger no run. Ask before fixing anything.
 
 Each step below rests on a result other teams published
 (`references/evidence.md`), on vendor docs (listed in the same file), or on
@@ -59,8 +62,9 @@ in `references/measuring.md`.
 1. **Saved history first.** Before any write to `.joggernaut/`, check it isn't tracked: `git ls-files .joggernaut` must succeed and list nothing (if it fails, say tracking can't be checked and write nowhere in the repository), and `.joggernaut` and the files in it must not be symbolic links. If the repository already has run history saved
    (a `runs.jsonl` someone gives you, or `.joggernaut/before.jsonl`), use it
    in place of `.joggernaut/before.jsonl` below for the diagnosis and go to
-   step 3. Before a fix, fetch the baseline it will be measured against as
-   in step 2: a saved file can't show it was read with every run finished.
+   step 3, including the check of what gates the merge. For an offline
+   review use only supplied files. Leave missing evidence open. Before a
+   fix, fetch a fresh baseline as in step 2.
    If the person's guard doesn't let you run the script's own GitHub calls,
    save GitHub's answers with `gh api` yourself and read them with `split
    --runs-dir` (`references/measuring.md`); the diagnosis is the same, and
@@ -84,10 +88,20 @@ in `references/measuring.md`.
      --out .joggernaut/before-ci.jsonl
    ```
 
+   **For a bill question**, use a separate file for all events. Fetch
+   without `--workflow`, with `--event ''` and a closed `--created
+   'START..END'` window. Include pushes, schedules and merge groups.
+   Check for missing runs before ranking costs. With only PR history,
+   report its share as a subtotal. Never use the all-event file for PR wait.
+
    A workflow that runs on `pull_request_target` instead is fetched with
    `--event pull_request_target`; `split` counts both as pull-request runs
-   (each run records the pull request's head commit, not the base's that
-   `GITHUB_SHA` names for that event).
+   using the head commit recorded on the run. On GitHub.com,
+   `GITHUB_SHA` for `pull_request_target` points to the default branch,
+   which can differ from the PR base. Confirm which revision the job
+   actually tested. If expected runs disappeared, check filters and any
+   available Policy insights for blocked events. Report the gap. Never
+   loosen a policy or count missing work as a saving.
 
    The cut-off leaves every run in the file finished: the file is also the
    baseline a fix is measured against, and `fetch` refuses runs still
@@ -99,26 +113,25 @@ in `references/measuring.md`.
    `--limit` if `fetch` says the window holds more), so each covers the same
    days, and join only the files from this fetch, by name
    (`cat .joggernaut/before-ci.jsonl .joggernaut/before-lint.jsonl >
-   .joggernaut/before.jsonl`): `split` then prints the PR wait across them
-   per commit. It tells workflows apart by file, not by display name (a run
-   saved with no file takes its file from another run of the same workflow
-   id, or stands for its id), and leaves out a commit with a run it can't
-   place. That line counts a commit
-   once every workflow it ran passed, timed from the first run's creation
-   (so a rerun and the wait for it count), keeping each workflow's first run
-   within 24 hours of that (a cut-off the script chooses, so a pull request reopened days later doesn't stretch the wait), and a commit's workflows may have tested different bases; a commit missing a required workflow can still
-   count, and its clock isn't the single-workflow line's. Split each
-   workflow too (`--workflow NAME`) to see its jobs. A saving in one
-   workflow shortens the wait only if that workflow finishes last for the
-   commit, so rank against the last required finish across workflows;
-   where the cross-workflow line doesn't cover every required workflow,
-   give each workflow's saving and say the pull-request-wide rank is
-   unknown. If two workflow files share a name, the split pools them: fetch
-   and split them apart.
+   .joggernaut/before.jsonl`). Split each workflow too (`--workflow NAME`)
+   to see its jobs. The cross-workflow calculation identifies workflows
+   by file or workflow ID. A display name can pool two files. Fetch and
+   split those separately.
 
-   It reads jobs through the jobs API, because `gh run view` lacks a job's
-   creation time and so can't show queue wait.
-3. **Split the time.**
+   The jobs API gives a job's creation time. `gh run view` alone can't
+   show its queue wait.
+
+3. **Check what gates the merge, then split the time.** Use supplied
+   evidence or, when authorized, read the effective rulesets and
+   branch protection for the target. Match each required name to its
+   reporting app and the commit GitHub evaluates. If a test merge has a
+   status, GitHub checks that merge. Otherwise it checks the head. A
+   check run and a commit status sharing a required name must both pass.
+   Include external checks. Where a required finish is missing or the
+   rules are unreadable, give workflow timings only. Leave the PR-wide
+   ranking open. If an optional job finished last, name the required
+   job that finished last and rank on its path. `split` sees both.
+
    `python3 scripts/measure.py split --in .joggernaut/before.jsonl`. It
    reports:
    - first, how many runs passed, of the runs that passed or failed (and how
@@ -139,16 +152,21 @@ in `references/measuring.md`.
      group that big, the headline is the blend, and says so); the slowest path below describes that
      group. A group can still hold runs that ran different sets of jobs;
      `split` says so under the headline, with the commonest set's own
-     median: report that beside the headline (if several sets tie for
-     commonest, name them instead of picking one). Report the headline as the PR
-     wait, naming its group, with the other groups beside it. The blended median over every run is printed
-     last and labelled as a blend: never report it as the PR wait. With several
-     workflows in the file each group is one workflow's runs and the blend
-     pools them; report the "PR wait across workflows" line instead, as the elapsed time for commits where two or more workflows were seen, read as follows: for each commit it takes each workflow's first run within 24 hours of the commit's first, drops the commit if any run of it didn't pass, of any event and under any pull request or branch (even if a later run passed), and times until their last job finished (an optional slow job counts; a workflow missing for a commit isn't in it). Report a pull-request-wide wait only when every required workflow is present. If branch protection requires only some
-     jobs (read `required_status_checks` as in ci-workflow; on 403 or 404,
-     say it is unknown), the required checks can't pass before the slowest
-     required job ends: say which job that is and rank on its path. Reviews,
-     conflicts and a merge queue can add wait that no run shows;
+     median. Give it beside the headline, or name the tied sets. When
+     there is no group of five, show the smaller groups and say why
+     there is no headline. Never call the blend the PR wait.
+   - With several workflows, the groups describe individual workflows.
+     "PR wait across workflows" needs two successful checks. It takes
+     the first successful run per workflow and event within 24 hours of
+     the first success's creation, through the last job done, including
+     time waiting for a rerun. Every run must pass. Commits with skipped
+     or neutral checks get a separate median over successful checks only.
+     Failed, cancelled or pending runs on the same commit exclude it,
+     even outside `--workflow` in this file. Check how many commits
+     lacked a workflow identity, a clear PR match or a finish time.
+     Optional jobs can stretch the result and missing checks can shorten
+     it. Confirm required finishes and tested revisions before calling it
+     PR wait. Reviews and a merge queue can add wait no run shows.
    - the slowest path: the chain of jobs that decided when each run ended.
      It starts at the job that finished last and steps back, at each job, to
      the job that finished last just before it was queued: GitHub queues a
@@ -185,7 +203,10 @@ in `references/measuring.md`.
      from the name, so a job whose own name holds " / " is grouped too);
    - pushes a day: distinct pull-request head commits that started CI
      (`pull_request` and `pull_request_target` runs alike), over the days
-     the file spans. A reopened pull request or a re-run of the same commit
+     in the common fetch window, quiet days included. With only a cut-off
+     or mixed history, `split` labels the span from first to last run.
+     Treat that rate as an estimate. For a daily cost decision, fetch one
+     complete window across all workflows. A reopened PR or rerun of the same commit
      isn't counted again. A run whose pull request had closed by the fetch,
      or a fork's, carries no pull-request number, so it is keyed by
      repository and branch (two pull requests from one branch count as one),
@@ -213,12 +234,20 @@ in `references/measuring.md`.
    lines (`measure.py cachelog --repo OWNER/NAME --job JOB_ID`), or the
    last lines of a step suspected of hanging. Where that evidence isn't
    there, leave the cause unconfirmed.
+
+   **Check for a change of machine.** When times jump under the same
+   label, compare the runner image and relevant tool versions from
+   `Set up job` on either side. Check whether a slow build or test step
+   actually emulates its target architecture. Installing QEMU alone
+   proves nothing. Compare like machines and targets. Put a native runner
+   trial on the person's list and keep the same output and tests.
 5. **Rank the fixes by the wait they would save, from these runs.**
-   The slowest path is the job that finishes last and, at each of its
-   `needs`, the needed job that finished last in that run (a needed job that
-   finished earlier isn't on the path), through called workflows' jobs:
-   check the chains `split` prints against the `needs:` graph in the
-   workflow as it was in the runs (a pull request can change it). Rank
+   Start at the **last required finish** on each push. Follow the last
+   prerequisite to finish at each `needs:` edge, through called workflows.
+   Check the chain against the workflow as it ran on that revision.
+   For example, if required tests finish at minute 8 and an independent
+   preview ends at minute 20, speeding up the preview saves no merge
+   wait. Trace the tests even when `split` highlights the preview. Rank
    within the headline group of runs, and say which group a cause touches:
    a saving in a suite that only some runs ran counts on those runs alone.
    For each cause on that path, get its seconds from these
@@ -242,18 +271,35 @@ in `references/measuring.md`.
    For each run, apply the saving to every path it touches, never more than that run's own time in the affected steps (zero for runs
    without the cause) and take the change in that run's last required
    finish: a saving on one of two near-equal paths shortens the wait only
-   by their gap. A day: add the per-run changes up over the history and
-   divide by the days it spans. Rank the observed causes by that, then list
-   the ceilings under their own heading. A push that starts several workflows has one last required finish, so apply a fix to all of them together and count one change per push. Fix #1 is the top observed cause. If every row is a ceiling, or a ceiling is larger, say the biggest cause isn't known yet, leave fix #1 undecided, and name the measurement that would settle it (for workers, repeated comparable runs at each count). A cause on a job that isn't on the slowest
-   path saves runner-minutes but not wait; list it with its runner-minutes
-   and its basis instead (a shared runner pool can turn freed minutes into
-   shorter machine waits; that shows only in `ci-measure`'s after). A rerun
-   flake goes under Reliability: the PR wait counts only the final attempt,
-   so give its cost per occurrence instead, observed: the runner-minutes of
-   the failed attempt's jobs that ran again, and the extra wait (first
-   attempt's start to the passing attempt's end, minus a typical passing
-   run; the subtraction is an estimate against the typical passing run, so show the actual interval too). A test that fails on many pull requests but is rarely rerun shows up there only a few times: where CI keeps test reports, run `measure.py flaky` (as ci-flaky-tests step 1 says) and list the tests recurring on several pull requests as candidates, counting their failed runs' runner-minutes (observed) and leaving their wait cost unknown where no rerun followed. Give a flake's daily cost as well, worked out on the push's last required finish as for the other causes (a flake in a workflow that doesn't finish last saves no wait, as long as its rerun doesn't hold a runner, a slot, or a shared resource such as a database lock that another required job waits for); if it is larger than fix #1's, it becomes fix #1, or the order is undecided where its estimate is too uncertain. Show it under Reliability either way. Never add savings of different causes up: their effects can overlap (less than the sum), combine (more, as with two equally long paths) or move the slowest path. Show the runs
-   and steps each number rests on.
+   by their gap. For example, two independent required jobs finish at
+   minutes 9 and 8. Cutting 4 minutes from the first moves the finish to
+   minute 8. That saves 1 minute of wait and 4 runner-minutes if the
+   second job and all other timings stay fixed.
+
+   Count each push once across workflows. Divide the sum of those changes
+   by the same span `split` used, before rounding. Rank observed causes
+   first and give ceilings separately. If a ceiling could beat the best
+   observed cause, all rows are ceilings or required finishes are missing,
+   leave fix #1 open. Name the measurement that would settle it.
+
+   **Keep three effects separate.**
+   - Work off the slowest path saves runner-minutes. If it also frees a
+     slot, machine or lock a required job needs, measure that wait after
+     the fix with `ci-measure`.
+   - A rerun belongs under Reliability. Show the interval from the first
+     attempt's start to the passing attempt's end. Subtract a typical
+     passing run for an estimate of the extra wait. Count the failed
+     attempt's runner-minutes on jobs that ran again. Estimate the daily
+     impact on the last required finish, including any wait for shared
+     resources. A flake can be fix #1 if the evidence puts it first.
+   - Where CI keeps test reports, run `measure.py flaky` as in
+     ci-flaky-tests step 1. List recurring failures even when nobody
+     reran them. Give those runs' runner-minutes and leave the extra
+     wait unknown without a rerun.
+
+   Show the run ids and steps behind each number. Never add different
+   fixes' savings. Two fixes can save the same minute or each save
+   nothing alone when two paths tie.
 
    When the question is the bill, first name what is billed and rank within that: storage by stored volume over time, minutes by runner-minutes (hosted runner
    minutes, cache or artifact storage; standard runners on public
@@ -273,6 +319,11 @@ in `references/measuring.md`.
    `runner_seconds_by_label` for per-second terms). Where a label's terms are unknown, give its usage
    and leave its dollars open. (Joggernaut is made by the team behind Jog,
    which sells CI runners; no skill recommends a provider.)
+
+   If the person supplied a detailed GitHub usage report, reconcile by
+   date, repository, workflow path and SKU. Compare quantity, discounts
+   and net charges. The report can pool events and branches. Keep a
+   per-PR estimate separate from what the account paid.
 6. **Report**, in this shape (a made-up example; every number in yours
    comes from the runs). When `split` says most runs fail, open with that
    line and the Reliability section, before the PR wait:
@@ -315,15 +366,17 @@ in `references/measuring.md`.
    List apart, for a person, anything that costs money (bigger runners, a new
    provider, a paid service) or changes repository settings (a merge queue).
    Never offer to run fewer tests before a merge.
-7. **Save the baseline** (`.joggernaut/baseline.md`, as
-   `references/measuring.md` says) so the fix can be measured later. If
+7. **Save the baseline.** With saved history alone, give a provisional
+   report and stop. Keep any existing baseline intact. With a fresh
+   fetch, follow `references/measuring.md` for `.joggernaut/baseline.md`. If
    `git ls-files .joggernaut` lists anything, the folder is tracked: stop
    and ask before writing there. Add the ranked list and the run file it came
    from, so a fixer skill in a later session starts from the same numbers.
    With more than one workflow, write one baseline each
    (`baseline-<workflow>.md`) and name in `baseline.md` which one fix #1
-   uses. Then ask before handing fix #1 to its skill, and record the
-   person's answer in the baseline. Do nothing more without a yes.
+   uses when there is one. If the ranking is open, save the evidence
+   needed to settle it and stop. Otherwise ask before handing fix #1 to
+   its skill. Record the person's answer in the baseline. Stop without a yes.
 
 ## What it measures
 
@@ -366,6 +419,9 @@ As their authors reported them; we didn't reproduce them.
 - OpenAI's Core Experimentation team asked Codex for ideas ranked by
   estimated CI minutes saved per day; the median went from roughly 10 to 4.5
   minutes after about 30 optimisation pull requests.
+- LightGBM reported about 60–90 minutes to build and test an ARM wheel
+  under emulation and about 15 minutes on native ARM. The CI service and
+  test set changed too, so this gives a lead to investigate.
 - The split differs by repository: on GitHub's own cli/cli a vendor measured
   3% waiting, 20% setup and 67% running. So measure; don't assume setup is
   the problem.

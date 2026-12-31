@@ -4,7 +4,7 @@ description: Use when a test "passes on rerun", fails now and then on the same c
 license: MIT
 compatibility: Needs Python 3.9+ and the GitHub CLI (gh), authenticated, to read GitHub Actions run history.
 metadata:
-  version: "0.1.0"
+  version: "0.4.0"
   homepage: https://github.com/usejog/joggernaut
 ---
 
@@ -97,7 +97,10 @@ a race. Each of these can hide a failure or drop coverage without making the cod
    alike, such as a report group and a suite with the same name. A test that
    passed only on a retry inside the job (Surefire's `flakyFailure`) counts
    as failing there. An XML file that isn't JUnit (coverage) is named and
-   skipped; an empty folder is no evidence.
+   skipped; an empty folder is no evidence. If a suite reports failures
+   or errors no case explains, `flaky` keeps explicit failures and
+   withholds passes from that report. Check the original test task
+   before treating any apparent pass as evidence of recovery.
    Read failed runs, and the runs around their failures, so a pass on both
    sides of each failure can show. Then:
 
@@ -133,6 +136,11 @@ a race. Each of these can hide a failure or drop coverage without making the cod
    (step 2). Its cost: the failed runs' runner-minutes, observed; the wait,
    only where a rerun followed. Several tests failing in one run share that
    run's cost.
+   Check that a rerun tested the same code. A full rerun can resolve a
+   called workflow's moving ref again. A partial rerun reuses the first
+   attempt's revision. Compare `referenced_workflows` paths and SHAs
+   on each run attempt where available. Mark unknown revisions and
+   investigate changed inputs before attributing a pass to a flake.
    Rank by occurrences times the observed cost of each (as ci-diagnose's Reliability section gives it).
 2. **Reproduce before changing anything.** Run the one test many times,
    in a fixed batch, the way CI ran it, then under strain: fewer CPUs or a busy
@@ -141,6 +149,16 @@ a race. Each of these can hide a failure or drop coverage without making the cod
    fails the way CI did. Record the command and the failure rate. **No
    reproduction, no fix** (a rule this skill sets: a fix you can't
    reproduce, you can't show works): report what you tried and stop.
+
+   **Prove the test executed on every repetition.** In package-list
+   mode Go can replay a pass, including its output. Keep the original
+   command and flags and add `-count=1` for each diagnostic invocation.
+   For Gradle, use `--rerun` on the test task if supported. Check the
+   outer task runner too. A task cache can replay both a log naming
+   the case and the entire XML report. Confirm a fresh execution at
+   every layer. A skipped case, Go's `(cached)`, or a Gradle test
+   task marked `UP-TO-DATE` or `FROM-CACHE` leaves the batch incomplete.
+   Report it and stop. Never fill the gaps with extra passes.
 
    **Measure a fresh baseline before editing.** Use the exploratory runs
    only to find the reproduction. On the unfixed revision, choose the size
@@ -158,11 +176,19 @@ a race. Each of these can hide a failure or drop coverage without making the cod
    list, says which it is:
    - **waiting on real time**: a sleep, a timer or a deadline that a slow
      machine misses. Fix: wait for the event itself (a future, a condition, a
-     callback, polling the observable state), or inject a fake clock;
+     callback, polling the observable state), or inject a fake clock.
+     Require evidence only this operation could produce. An echo of
+     the command can arrive before it runs. Keep the original deadline
+     and assert the result after the completion signal.
    - **shared state**: a global, a file, a port, a database row another test
      also uses. Fix: isolate it per test or per worker;
-   - **order dependence**: the test relies on another test running first.
-     Fix: give it its own setup;
+   - **order dependence**. Save the seed, file list and worker layout.
+     A Playwright retry gets a fresh worker and browser, which can
+     erase the cause. Reproduce the same failure in the original order.
+     Bisect the preceding cases for diagnosis only. If the test fails
+     alone, look for missing setup. If a predecessor makes it fail,
+     restore shared state even on errors. Verify the original full
+     order, shuffled suite and isolated case after the repair.
    - **a race in the code**: the test is right and the code is wrong. Fix the
      code;
    - **something outside the code**: a real network call or service. Fix:
@@ -216,6 +242,11 @@ This is reasoning from how CI works, not a measurement.
 ## Why this works: what others measured
 
 As their authors reported them; we didn't reproduce them.
+
+- tuios saw 6 failures in 50 runs under Go's race detector. The shell
+  and terminal could both echo the marker before execution. Waiting
+  for output unique to the executed command gave 0 failures in 50
+  under the same stress. This estimates only that stress condition.
 
 - Clipboard writes that given the error, the stack trace and the code,
   "nearly all will add a retry or increase timeouts" (an observation, not

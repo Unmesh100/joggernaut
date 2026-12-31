@@ -42,3 +42,21 @@ marked "GitHub docs" or "Go's docs" in `SKILL.md` rests on one of these.
 - [Playwright: sharding](https://playwright.dev/docs/test-sharding): `--shard=x/y`; "Playwright Test defaults to file-level granularity, meaning entire test files are assigned to shards".
 - [Rails guides: configuring, `config.log_level`](https://guides.rubyonrails.org/configuring.html#config-log-level): "This option defaults to `:debug` for all environments except production, where it defaults to `:info`."
 - [Ruby: Logger](https://docs.ruby-lang.org/en/3.4/Logger.html): called with a block, "the block is not evaluated unless the log level permits the entry actually to be written", while in "the string form" "the string is always evaluated, regardless of the log level".
+
+## Sources checked on 30 Dec 2026
+
+These are the authors' results. We did not reproduce them.
+
+| Source | What it reports | Grade |
+|---|---|---|
+| [DOSS engineering](https://www.doss.com/resources/eng-blog/how-we-halved-our-deploy-times-mostly-by-doing-less) | One Jest suite had shard times of ten minutes and three around five to six. Balancing by recorded time gave about seven minutes each. Run count unstated. | A |
+| [Ramp Glass engineering](https://glass.ramp.com/news/how-we-made-our-ci-3x-faster) | Sharing Vitest workers caused 650 failures with little time saved. The team also describes pinning one timing record per run. | A |
+| [PostHog #128491](https://github.com/PostHog/posthog/pull/128491) | The third shard finished last on 34 of 35 sampled runs. File startup mattered. The candidate had just one run. | A |
+| [Canonical Landscape UI #968](https://github.com/canonical/landscape-ui/pull/968) | On its four-core SaaS job, four versus eight Playwright workers gave medians of 51.8 versus 70.6 seconds. Tests failing then passing on retry totaled zero versus nine across three trials per setting. | A |
+| [Nanobot #6684](https://github.com/HKUDS/nanobot/pull/6684) | Its Vitest 2.1.9 comparison found an unhit inner branch credited with 949 hits after merging coverage. The team kept one full coverage run. | A |
+
+### How to check the result
+
+- [PostHog #57227](https://github.com/PostHog/posthog/pull/57227) — The first requester could inherit shared database setup time.
+- [pytest-xdist fixtures](https://pytest-xdist.readthedocs.io/en/stable/how-to.html) — A session fixture may execute once in each worker that uses it.
+- [pytest-xdist distribution](https://pytest-xdist.readthedocs.io/en/stable/distribution.html) — Tests can be grouped by scope or by file.

@@ -4,7 +4,7 @@ description: Use when coding agents push again and again to find format, lint or
 license: MIT
 compatibility: Needs git, Python 3.9+ and the GitHub CLI (gh), authenticated, to measure GitHub Actions runs.
 metadata:
-  version: "0.1.0"
+  version: "0.4.0"
   homepage: https://github.com/usejog/joggernaut
 ---
 
@@ -70,8 +70,12 @@ and stop.** The audit leaves hooks, workflows and settings alone.
 2. **Add a fast pre-push check.** Find the repository's own format, lint and
    type-check commands (package scripts, Makefile, CI workflow). First look
    at what hooks run now (`git config --show-origin --get-all core.hooksPath`,
-   the executable files in `.git/hooks`, and any `.githooks/pre-push`). If
-   `core.hooksPath` is already set, by a hook tool (lefthook, husky,
+   the executable files in `.git/hooks`, and any `.githooks/pre-push`).
+   Resolve the path and check who owns it. Leave shared, external,
+   symlinked and disabled hooks alone. Offer a repository-local change
+   for review if adding a check would touch one. For generated hooks,
+   change only the repository's source configuration. If a local
+   `core.hooksPath` is already set by a hook tool (lefthook, husky,
    pre-commit) or by hand, keep it: add the checks to the tool's config or
    to the pre-push already in that folder, with the same rules, so both can
    still stop a push; use the template there only if that folder has no
@@ -90,13 +94,20 @@ and stop.** The audit leaves hooks, workflows and settings alone.
    numbers from step 1 apart: runner-minutes it can save (the minutes of
    failed rounds the hook would have caught: check that it catches those
    errors on the changed files; the hook itself uses no runner) and wait
-   (it pays when the hook's total time, over every run of it, including the attempts it stopped and the fixed ones after, is less than the time until those rounds' failing checks reported; with only push counts, that is an estimate: say how many stopped attempts it assumes). Install it alongside any
-   pre-push hook already there, and check each one can still stop a push. Boardy's hook runs in under 9 seconds.
+   (it pays when the hook's total time, over every run of it, including the attempts it stopped and the fixed ones after, is less than the time until those rounds' failing checks reported; with only push counts, that is an estimate: say how many stopped attempts it assumes). For a repository-owned
+   hook, check that both the old and new checks can still stop a push. Boardy's hook runs in under 9 seconds.
 3. **Keep the server check.** The same checks stay in CI as required checks.
    Agents can skip hooks (at one project, 118 of 411 agent push commands
    did; most of the reasons the agents wrote cited an exception the rules
    allowed, unverified), so a hook is a shortcut, never the gate. Never remove
    or weaken a CI check because a hook now runs it.
+
+   Match the required name and expected app to the revision GitHub
+   checks. Inspect both check runs and commit statuses. A shared name
+   requires both to pass. Verify the hook catches a known violation
+   locally and that the server independently rejects that violation
+   from existing evidence or an authorized test. Never bypass the
+   hook or write a status to manufacture a result.
 4. **Add the rules for agents.** Append to the repository's AGENTS.md (create it
    if missing; also CLAUDE.md if that is what the repository uses) with the
    rules in `references/agents-snippet.md` in this folder, which include:
@@ -115,8 +126,9 @@ and stop.** The audit leaves hooks, workflows and settings alone.
      agent, approved the current head.
 5. **For Claude Code users, offer a Stop hook** in `.claude/settings.json`
    that runs the pre-push checks when the agent finishes. With the template
-   installed as the repository's pre-push hook, the command is this; with a
-   hook tool, its own command for the same checks:
+   installed and verified as the repository's pre-push hook, use the
+   command below. Only pass `--all` to a hook known to support it.
+   For a hook tool use its documented command for the same checks.
 
    ```sh
    python3 -I -c 'import json,sys;sys.exit(json.load(sys.stdin.buffer,parse_constant=int).get("stop_hook_active") is not True)' 2>/dev/null && exit 0
